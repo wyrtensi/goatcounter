@@ -81,7 +81,7 @@ func TestEmailReports(t *testing.T) {
 				/c                                            2    (new)
 				/b                                            2     100%
 				/d                                            1       0%
-				/a                                            1    (new)
+				/a                                            1       0%
 				Referrer                                        Visitors
 				(no data)                                              5
 				xx                                                     1

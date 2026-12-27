@@ -139,10 +139,10 @@ func (f Filter) Match(path, title string, event bool) bool {
 	}
 	var match bool
 	if matchPath {
-		match = re.MatchString(path)
+		match = re.MatchString(strings.ToLower(path))
 	}
 	if matchTitle && !match {
-		match = re.MatchString(title)
+		match = re.MatchString(strings.ToLower(title))
 	}
 	if not {
 		match = !match
@@ -220,6 +220,9 @@ func PathFilterFromQuery(ctx context.Context, query string) (PathFilter, error) 
 	}
 	if matchPath && matchTitle {
 		or = "or"
+		if not != "" {
+			or = "and"
+		}
 	}
 	if !atEnd {
 		like = like + "%"

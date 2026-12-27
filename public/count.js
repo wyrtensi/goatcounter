@@ -107,6 +107,17 @@
 			f()
 	}
 
+	// Safely access localStorage (may throw SecurityError when blocked).
+	var storage_get = function(k) {
+		try { return localStorage && localStorage.getItem(k) } catch (_) { return null }
+	}
+	var storage_set = function(k, v) {
+		try { if (localStorage) localStorage.setItem(k, v) } catch (_) {}
+	}
+	var storage_remove = function(k) {
+		try { if (localStorage) localStorage.removeItem(k) } catch (_) {}
+	}
+
 	// Filter some requests that we (probably) don't want to count.
 	window.goatcounter.filter = function() {
 		if ('visibilityState' in document && document.visibilityState === 'prerender')
@@ -117,7 +128,7 @@
 			return 'localhost'
 		if (!goatcounter.allow_local && location.protocol === 'file:')
 			return 'localfile'
-		if (localStorage && localStorage.getItem('skipgc') === 't')
+		if (storage_get('skipgc') === 't')
 			return 'disabled with #toggle-goatcounter'
 		return false
 	}
@@ -236,12 +247,12 @@
 
 	// Make it easy to skip your own views.
 	if (location.hash === '#toggle-goatcounter') {
-		if (localStorage.getItem('skipgc') === 't') {
-			localStorage.removeItem('skipgc', 't')
+		if (storage_get('skipgc') === 't') {
+			storage_remove('skipgc')
 			alert('GoatCounter tracking is now ENABLED in this browser.')
 		}
 		else {
-			localStorage.setItem('skipgc', 't')
+			storage_set('skipgc', 't')
 			alert('GoatCounter tracking is now DISABLED in this browser until ' + location + ' is loaded again.')
 		}
 	}

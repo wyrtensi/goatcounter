@@ -17,4 +17,5 @@ select
 from x
 left join refs using (ref_id)
 {{:has_domain where refs.ref not like :ref}}
+order by x.count desc, x.ref_id
 limit :limit offset :offset

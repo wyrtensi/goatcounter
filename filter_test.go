@@ -19,6 +19,9 @@ func TestFilterMatch(t *testing.T) {
 		{"/hello in:path at:start at:end", "/hello", "Hello, world", false, true},
 
 		{"HELLO", "/hello", "Hello, world", false, true},
+		{"hello", "/Hello", "World", false, true},
+		{"world in:title", "/x", "HELLO WORLD", false, true},
+		{"hello in:path", "/HELLO", "world", false, true},
 	}
 
 	for _, tt := range tests {

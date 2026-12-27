@@ -2,11 +2,10 @@ package goatcounter
 
 import (
 	"cmp"
-
 	"context"
 	"fmt"
+	"math"
 	"slices"
-
 	"strings"
 	"time"
 
@@ -144,7 +143,7 @@ func (h *HitStats) ListTopRefs(ctx context.Context, rng ztime.Range, pathFilter 
 		"filter":     filterSQL,
 		"ref":        site.LinkDomainURL(false) + "%",
 		"limit":      limit + 1,
-		"limit2":     limit + (limit * 3),
+		"limit2":     (max(offset, 0) + max(limit, 0) + 1) * 4,
 		"offset":     offset,
 		"has_domain": site.LinkDomain != "",
 	})
@@ -299,9 +298,9 @@ func (h *HitStats) ListSizes(ctx context.Context, rng ztime.Range, pathFilter Pa
 		{ID: sizeUnknown, Count: 0},
 	}
 	for i := range h.Stats {
-		x, _ := zstrconv.ParseInt[int16](h.Stats[i].Name, 10)
+		x, _ := zstrconv.ParseInt[int32](h.Stats[i].Name, 10)
 		switch {
-		case x == 0:
+		case x <= 0:
 			ns[4].Count += h.Stats[i].Count
 		case x <= 600:
 			ns[0].Count += h.Stats[i].Count
@@ -335,7 +334,7 @@ func (h *HitStats) ListSize(ctx context.Context, id string, rng ztime.Range, pat
 	case sizeDesktop:
 		minSize, maxSize = 1000, 1920
 	case sizeDesktopHD:
-		minSize, maxSize = 1920, 99999
+		minSize, maxSize = 1920, math.MaxInt32
 	case sizeUnknown:
 		empty = true
 	default:

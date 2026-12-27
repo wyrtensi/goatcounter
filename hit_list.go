@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/lib/pq"
 	"zgo.at/errors"
@@ -370,7 +371,11 @@ func (h HitLists) Diff(ctx context.Context, rng, prev ztime.Range) ([]float64, e
 		return nil, nil
 	}
 
-	d := -rng.End.Sub(rng.Start)
+	end := rng.End
+	if end.Second() == 59 {
+		end = end.Truncate(time.Second).Add(time.Second)
+	}
+	d := -end.Sub(rng.Start)
 	prev = ztime.NewRange(rng.Start.Add(d)).To(rng.End.Add(d))
 
 	paths := make([]PathID, 0, len(h))

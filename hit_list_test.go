@@ -2,7 +2,9 @@ package goatcounter_test
 
 import (
 	"fmt"
+	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -623,5 +625,92 @@ func TestHitListsListPathsLike(t *testing.T) {
 				t.Errorf("\nhave: %s\nwant: %s", have, tt.want)
 			}
 		})
+	}
+}
+
+func TestPathFilterNot(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.FromString("2020-06-18 12:00:00")
+	ctx = ztime.WithNow(ctx, now)
+	rng := ztime.NewRange(now.Add(-time.Hour)).To(now.Add(time.Hour))
+
+	gctest.StoreHits(ctx, t, false,
+		Hit{FirstVisit: true, Path: "/foo", Title: "bar"},
+		Hit{FirstVisit: true, Path: "/baz", Title: "foo"},
+		Hit{FirstVisit: true, Path: "/qux", Title: "qux"},
+		Hit{FirstVisit: true, Path: "/foobaz", Title: "foo"},
+	)
+
+	tests := []struct {
+		query string
+		want  []string
+	}{
+		{"foo :not", []string{"/qux"}},
+		{"foo in:path :not", []string{"/baz", "/qux"}},
+		{"foo in:title :not", []string{"/foo", "/qux"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			pf, err := PathFilterFromQuery(ctx, tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stats HitLists
+			_, _, err = stats.List(ctx, rng, pf, nil, 10, GroupHourly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make([]string, len(stats))
+			for i, s := range stats {
+				got[i] = s.Path
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("query %q: have %v, want %v", tt.query, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHitListsDiffBoundary(t *testing.T) {
+	ctx := gctest.DB(t)
+	curStart := time.Date(2020, 1, 20, 0, 0, 0, 0, time.UTC)
+	curEnd := time.Date(2020, 1, 20, 23, 59, 59, 0, time.UTC)
+	rng := ztime.NewRange(curStart).To(curEnd)
+
+	gctest.StoreHits(ctx, t, false,
+		// /a has 1 hit in prev start hour (00:00:00) and 1 hit in cur -> 0% diff.
+		Hit{FirstVisit: true, Path: "/a", CreatedAt: time.Date(2020, 1, 19, 0, 0, 0, 0, time.UTC)},
+		Hit{FirstVisit: true, Path: "/a", CreatedAt: time.Date(2020, 1, 20, 12, 0, 0, 0, time.UTC)},
+		// /b has 2 hits in cur start hour (00:00:00) and 0 in prev -> +Inf (new).
+		Hit{FirstVisit: true, Path: "/b", CreatedAt: time.Date(2020, 1, 20, 0, 0, 0, 0, time.UTC)},
+		Hit{FirstVisit: true, Path: "/b", CreatedAt: time.Date(2020, 1, 20, 0, 0, 0, 0, time.UTC)},
+	)
+
+	var pages HitLists
+	_, _, err := pages.List(ctx, rng, PathFilter{}, nil, 10, GroupDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffs, err := pages.Diff(ctx, rng, rng)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pages) != 2 || len(diffs) != 2 {
+		t.Fatalf("got %d pages and %d diffs, want 2 each", len(pages), len(diffs))
+	}
+	for i, p := range pages {
+		switch p.Path {
+		case "/a":
+			if diffs[i] != 0 {
+				t.Errorf("/a diff: have %v, want 0", diffs[i])
+			}
+		case "/b":
+			if !math.IsInf(diffs[i], 1) {
+				t.Errorf("/b diff: have %v, want +Inf", diffs[i])
+			}
+		default:
+			t.Errorf("unexpected path %q", p.Path)
+		}
 	}
 }

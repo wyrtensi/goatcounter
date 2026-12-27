@@ -1,7 +1,6 @@
 with x as (
 	select ref_id, ref_scheme from refs
 	where lower(ref) = lower(:ref)
-	limit :limit offset :offset
 ),
 y as (
 	select
@@ -18,4 +17,5 @@ select
 	y.count
 from y
 join paths using(path_id)
-order by count desc
+order by y.count desc, paths.path asc
+limit :limit offset :offset

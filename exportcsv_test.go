@@ -143,3 +143,99 @@ func TestCSVExport(t *testing.T) {
 		}
 	})
 }
+
+func TestImportCSVEmptyHeader(t *testing.T) {
+	ctx := gctest.DB(t)
+	persist := func(goatcounter.Hit, bool) {}
+
+	for _, input := range []string{"", "\n", "\"\"\n", "1Path\n"} {
+		_, err := goatcounter.ImportCSV(ctx, strings.NewReader(input), false, false, persist)
+		if err == nil {
+			t.Errorf("input %q: expected error, got nil", input)
+		}
+	}
+}
+
+func TestExportCSVRowHitValidationAndUTC(t *testing.T) {
+	ctx := gctest.DB(t)
+	siteID := goatcounter.MustGetSite(ctx).ID
+
+	t.Run("validation errors not bypassed when size is set", func(t *testing.T) {
+		cases := []struct {
+			name string
+			row  goatcounter.ExportCSVRow
+		}{
+			{
+				name: "missing path",
+				row: goatcounter.ExportCSVRow{
+					Path:       "",
+					Event:      "0",
+					Bot:        "0",
+					FirstVisit: "1",
+					Size:       "1024,0,1",
+					CreatedAt:  "2020-06-18T12:00:00Z",
+				},
+			},
+			{
+				name: "invalid date",
+				row: goatcounter.ExportCSVRow{
+					Path:       "/ok",
+					Event:      "0",
+					Bot:        "0",
+					FirstVisit: "1",
+					Size:       "1024,0,1",
+					CreatedAt:  "not-a-date",
+				},
+			},
+			{
+				name: "invalid ref scheme",
+				row: goatcounter.ExportCSVRow{
+					Path:       "/ok",
+					Event:      "0",
+					Bot:        "0",
+					FirstVisit: "1",
+					RefScheme:  "z",
+					Size:       "1024,0,1",
+					CreatedAt:  "2020-06-18T12:00:00Z",
+				},
+			},
+			{
+				name: "invalid size",
+				row: goatcounter.ExportCSVRow{
+					Path:       "/ok",
+					Event:      "0",
+					Bot:        "0",
+					FirstVisit: "1",
+					Size:       "not-a-size",
+					CreatedAt:  "2020-06-18T12:00:00Z",
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, err := tc.row.Hit(ctx, siteID); err == nil {
+					t.Errorf("expected validation error, got nil")
+				}
+			})
+		}
+	})
+
+	t.Run("created_at normalized to UTC", func(t *testing.T) {
+		row := goatcounter.ExportCSVRow{
+			Path:       "/tz",
+			Event:      "0",
+			Bot:        "0",
+			FirstVisit: "1",
+			Size:       "1024,0,1",
+			CreatedAt:  "2020-06-18T14:30:00+02:00",
+		}
+		hit, err := row.Hit(ctx, siteID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := time.Date(2020, 6, 18, 12, 30, 0, 0, time.UTC)
+		if hit.CreatedAt.Location() != time.UTC || !hit.CreatedAt.Equal(want) {
+			t.Fatalf("CreatedAt: have %v (%v), want %v (UTC)", hit.CreatedAt, hit.CreatedAt.Location(), want)
+		}
+	})
+}

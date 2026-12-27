@@ -196,9 +196,13 @@ func ImportCSV(
 	}
 
 	if len(header) == 0 || !strings.HasPrefix(header[0], ExportCSVVersion) {
+		got := ""
+		if len(header) > 0 && len(header[0]) > 0 {
+			got = header[0][:1]
+		}
 		return nil, errors.Errorf(
 			"goatcounter.Import: wrong version of CSV database: %s (expected: %s)",
-			header[0][:1], ExportCSVVersion)
+			got, ExportCSVVersion)
 	}
 
 	if replace {
@@ -353,7 +357,7 @@ func (row ExportCSVRow) Hit(ctx context.Context, siteID SiteID) (Hit, error) {
 	hit.Event = zbool.Bool(v.Boolean("event", row.Event))
 	hit.Bot = int(v.Integer("bot", row.Bot))
 	hit.FirstVisit = zbool.Bool(v.Boolean("firstVisit", row.FirstVisit))
-	hit.CreatedAt = v.Date("createdAt", row.CreatedAt, time.RFC3339)
+	hit.CreatedAt = v.Date("createdAt", row.CreatedAt, time.RFC3339).UTC()
 
 	if row.RefScheme != "" {
 		v.Include("refScheme", row.RefScheme,
@@ -364,8 +368,9 @@ func (row ExportCSVRow) Hit(ctx context.Context, siteID SiteID) (Hit, error) {
 	}
 
 	if row.Size != "" {
-		err := hit.Size.UnmarshalText([]byte(row.Size))
-		return hit, err
+		if err := hit.Size.UnmarshalText([]byte(row.Size)); err != nil {
+			v.Append("size", err.Error())
+		}
 	}
 
 	return hit, v.ErrorOrNil()

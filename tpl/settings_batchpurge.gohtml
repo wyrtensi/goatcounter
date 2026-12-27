@@ -83,8 +83,8 @@ delete (?i)/archive/%
 			<div class="box">
 				<h4>{{.T "header/renaming|Renaming the following paths"}}</h4>
 				<div class="preview-batchmerge indent">
-					{{$i := 0}}
 					{{range $dst, $src := .Renames}}
+						{{$i := 0}}
 						<h5>
 							{{- if eq $dst.ID 0 -}}
 								{{$.T "header/merging-to|Renaming to %(path)" $dst.Path}}

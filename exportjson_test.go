@@ -55,6 +55,9 @@ func TestJSONExport(t *testing.T) {
 		defer fp.Close()
 		export.RunJSON(ctx, fp, false)
 		fp.Close()
+		if export.NumRows == nil || *export.NumRows == 0 {
+			t.Fatalf("expected non-zero NumRows, got %v", export.NumRows)
+		}
 	}
 
 	testData := func(t *testing.T, firstPathID int) {
@@ -275,6 +278,244 @@ func TestJSONExport(t *testing.T) {
 		`
 		if d := ztest.Diff(have.String(), want, ztest.DiffNormalizeWhitespace); d != "" {
 			t.Fatal(d)
+		}
+	}
+}
+
+func TestImportJSONValidationPreservesData(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	gctest.StoreHits(ctx, t, false,
+		Hit{FirstVisit: true, Path: "/keep", Title: "Keep"},
+	)
+
+	countPaths := func() int {
+		t.Helper()
+		var n int
+		if err := zdb.Get(ctx, &n, `select count(*) from paths where site_id=?`, MustGetSite(ctx).ID); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	writeZip := func(files map[string]string) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "bad.zip")
+		fp, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(fp)
+		for name, body := range files {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(body)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := fp.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("corrupt zip", func(t *testing.T) {
+		bad := filepath.Join(t.TempDir(), "corrupt.zip")
+		if err := os.WriteFile(bad, []byte("not a zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ImportJSON(ctx, bad, true, false); err == nil {
+			t.Fatal("expected error for corrupt zip")
+		}
+		if got := countPaths(); got != 1 {
+			t.Fatalf("site data was wiped: got %d paths, want 1", got)
+		}
+	})
+
+	t.Run("missing files", func(t *testing.T) {
+		bad := writeZip(map[string]string{
+			"info.json": `{"export_version":"1.0"}`,
+		})
+		if _, err := ImportJSON(ctx, bad, true, false); err == nil {
+			t.Fatal("expected error for incomplete zip")
+		}
+		if got := countPaths(); got != 1 {
+			t.Fatalf("site data was wiped: got %d paths, want 1", got)
+		}
+	})
+
+	t.Run("unknown version", func(t *testing.T) {
+		files := map[string]string{
+			"info.json": `{"export_version":"99.0"}`,
+		}
+		for _, f := range []string{
+			"paths.jsonl", "refs.jsonl", "browsers.jsonl", "systems.jsonl",
+			"locations.jsonl", "languages.jsonl", "browser_stats.jsonl", "system_stats.jsonl",
+			"location_stats.jsonl", "size_stats.jsonl", "language_stats.jsonl", "hit_stats.jsonl",
+		} {
+			files[f] = ""
+		}
+		bad := writeZip(files)
+		if _, err := ImportJSON(ctx, bad, true, false); err == nil {
+			t.Fatal("expected error for unknown export version")
+		}
+		if got := countPaths(); got != 1 {
+			t.Fatalf("site data was wiped: got %d paths, want 1", got)
+		}
+	})
+}
+
+func TestImportJSONFirstHitAtNotMovedForward(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	gctest.StoreHits(ztime.WithNow(ctx, ztime.FromString("2001-04-05 15:16:17")), t, false,
+		Hit{FirstVisit: true, Path: "/a", Title: "AAA"},
+	)
+
+	var export Export
+	fp, err := export.CreateJSON(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if export.Path != "" {
+			os.Remove(export.Path)
+		}
+	}()
+	export.RunJSON(ctx, fp, false)
+	fp.Close()
+
+	var site Site
+	site.Defaults(ctx)
+	site.Code = "earlier-site"
+	site.Settings.Collect.Set(CollectHits)
+	site.FirstHitAt = ztime.FromString("2000-01-01 00:00:00")
+	ctx2 := WithSite(gctest.Site(ctx, t, &site, nil), &site)
+
+	first, err := ImportJSON(ctx2, export.Path, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != nil {
+		t.Fatalf("expected nil firstHitAt so existing earlier FirstHitAt is kept, got %v", first)
+	}
+}
+
+func TestRunJSONErrorRecordedAndFileRemoved(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	var export Export
+	fp, err := export.CreateJSON(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Close file handle before RunJSON so writing fails deterministically.
+	if err := fp.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	export.RunJSON(ctx, fp, false)
+
+	if export.Error == nil || *export.Error == "" {
+		t.Fatalf("expected export.Error to be set, got %v", export.Error)
+	}
+	if _, err := os.Stat(export.Path); !os.IsNotExist(err) {
+		t.Fatalf("expected partial zip %q to be removed, stat err=%v", export.Path, err)
+	}
+	var saved Export
+	if err := saved.ByID(ctx, export.ID); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Error == nil || *saved.Error == "" {
+		t.Fatalf("expected saved export.Error in DB to be set, got %v", saved.Error)
+	}
+}
+
+func TestImportJSONHitStatsBeforeOtherStats(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	gctest.StoreHits(ztime.WithNow(ctx, ztime.FromString("2001-04-05 15:16:17")), t, false,
+		Hit{FirstVisit: true, Path: "/a", Title: "AAA", Location: "ID", Size: []float64{1920},
+			UserAgentHeader: "Mozilla/5.0 (X11; Linux x86_64; rv:80.0) Gecko/20100101 Firefox/80.0"},
+	)
+
+	var export Export
+	fp, err := export.CreateJSON(ctx, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if export.Path != "" {
+			os.Remove(export.Path)
+		}
+	}()
+	export.RunJSON(ctx, fp, false)
+	fp.Close()
+
+	// Re-pack the zip in alphabetical order so hit_stats.jsonl precedes
+	// language_stats.jsonl, location_stats.jsonl, size_stats.jsonl, and system_stats.jsonl.
+	zr, err := zip.OpenReader(export.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	files := slices.Clone(zr.File)
+	slices.SortFunc(files, func(a, b *zip.File) int {
+		return cmp.Compare(filepath.Base(a.Name), filepath.Base(b.Name))
+	})
+
+	rezipPath := filepath.Join(t.TempDir(), "sorted.zip")
+	out, err := os.Create(rezipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(out)
+	for _, f := range files {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := zw.Create(filepath.Base(f.Name))
+		if err != nil {
+			rc.Close()
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(w, rc); err != nil {
+			rc.Close()
+			t.Fatal(err)
+		}
+		rc.Close()
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var site Site
+	site.Defaults(ctx)
+	site.Code = "sorted-import"
+	site.Settings.Collect.Set(CollectHits)
+	ctx2 := WithSite(gctest.Site(ctx, t, &site, nil), &site)
+
+	if _, err := ImportJSON(ctx2, rezipPath, true, false); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tbl := range []string{"hit_counts", "ref_counts", "location_stats", "size_stats", "system_stats", "language_stats"} {
+		var n int
+		if err := zdb.Get(ctx2, &n, `select count(*) from `+tbl+` where site_id=?`, site.ID); err != nil {
+			t.Fatalf("%s: %s", tbl, err)
+		}
+		if n != 1 {
+			t.Errorf("%s: got %d rows for imported site, want 1", tbl, n)
 		}
 	}
 }

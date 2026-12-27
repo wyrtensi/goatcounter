@@ -128,6 +128,20 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 		fp.Close()
 	}()
 
+	fail := func(exportErr error) {
+		l.Error(ctx, exportErr, "export", e)
+		e.Error = new(exportErr.Error())
+		if err := zdb.Update(ctx, e, "error"); err != nil {
+			l.Error(ctx, err)
+		}
+		_ = z.Close()
+		_ = fp.Close()
+		_ = os.Remove(e.Path)
+	}
+
+	numRows := 0
+	e.NumRows = &numRows
+
 	var (
 		whereDay, whereHour string
 		params              = map[string]any{"site_id": siteID}
@@ -139,61 +153,61 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 	}
 	tables := []struct {
 		p string
-		f func(w io.Writer) error
+		f func(w io.Writer) (int, error)
 	}{
-		{"paths", func(w io.Writer) error {
+		{"paths", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportPath](ctx, w,
 				`select path_id, path, title, event from paths where site_id=:site_id`, params)
 		}},
-		{"refs", func(w io.Writer) error {
+		{"refs", func(w io.Writer) (int, error) {
 			return queryToJSON[Ref](ctx, w, `
 				select ref_id, ref, ref_scheme from refs
 				where ref_id in (select ref_id from ref_counts where site_id=:site_id group by ref_id)
 				order by ref_id asc`, params)
 		}},
-		{"browsers", func(w io.Writer) error {
+		{"browsers", func(w io.Writer) (int, error) {
 			return queryToJSON[Browser](ctx, w, `select * from browsers`)
 		}},
-		{"systems", func(w io.Writer) error {
+		{"systems", func(w io.Writer) (int, error) {
 			return queryToJSON[System](ctx, w, `select * from systems`)
 		}},
-		{"locations", func(w io.Writer) error {
+		{"locations", func(w io.Writer) (int, error) {
 			return queryToJSON[Location](ctx, w, `select location_id, country, region, country_name, region_name from locations`)
 		}},
-		{"languages", func(w io.Writer) error {
+		{"languages", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportLanguage](ctx, w, `select * from languages`)
 		}},
-		{"browser_stats", func(w io.Writer) error {
+		{"browser_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportBrowserStat](ctx, w, `
 				select substr(cast(day as text), 0, 11) as day, path_id, browser_id, count
 				from browser_stats
 				where site_id=:site_id `+whereDay+` order by day asc`, params)
 		}},
-		{"system_stats", func(w io.Writer) error {
+		{"system_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportSystemStat](ctx, w, `
 				select substr(cast(day as text), 0, 11) as day, path_id, system_id, count
 				from system_stats
 				where site_id=:site_id `+whereDay+` order by day asc`, params)
 		}},
-		{"location_stats", func(w io.Writer) error {
+		{"location_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportLocationStat](ctx, w, `
 				select substr(cast(day as text), 0, 11) as day, path_id, location, count
 				from location_stats
 				where site_id=:site_id `+whereDay+` order by day asc`, params)
 		}},
-		{"size_stats", func(w io.Writer) error {
+		{"size_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportSizeStat](ctx, w, `
 				select substr(cast(day as text), 0, 11) as day, path_id, width, count
 				from size_stats
 				where site_id=:site_id `+whereDay+` order by day asc`, params)
 		}},
-		{"language_stats", func(w io.Writer) error {
+		{"language_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportLanguageStat](ctx, w, `
 				select substr(cast(day as text), 0, 11) as day, path_id, language, count
 				from language_stats
 				where site_id=:site_id `+whereDay+` order by day asc`, params)
 		}},
-		//{"campaign_stats", func(w io.Writer) error {
+		//{"campaign_stats", func(w io.Writer) (int, error) {
 		//	return queryToJSON[ExportCampaignStat](ctx, w, `
 		//		select substr(cast(day as text), 0, 11) as day, path_id, campaign_id, ref, count
 		//		from campaign_stats
@@ -203,7 +217,7 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 		// Export ref_counts as hit_stats. hit_counts is identical, just without
 		// the ref_id dimension. Don't really need to include both in the
 		// export.
-		{"hit_stats", func(w io.Writer) error {
+		{"hit_stats", func(w io.Writer) (int, error) {
 			return queryToJSON[ExportHitStat](ctx, w, `
 				select hour, path_id, ref_id, total
 				from ref_counts
@@ -217,11 +231,11 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 	{ // Write info
 		w, err := z.Create(filepath.Join(dir, "info.json"))
 		if err != nil {
-			l.Error(ctx, "err", err)
+			fail(err)
 			return
 		}
 		u := MustGetUser(ctx)
-		j, _ := json.MarshalIndent(ExportInfo{
+		j, err := json.MarshalIndent(ExportInfo{
 			ExportVersion:      ExportJSONVersion,
 			GoatcounterVersion: Version,
 			CreatedFor:         GetSite(ctx).Display(ctx),
@@ -229,12 +243,12 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 			CreatedAt:          ztime.Now(ctx).Truncate(time.Second),
 		}, "", "  ")
 		if err != nil {
-			l.Error(ctx, "err", err)
+			fail(err)
 			return
 		}
 		_, err = w.Write(append(j, '\n'))
 		if err != nil {
-			l.Error(ctx, "err", err)
+			fail(err)
 			return
 		}
 	}
@@ -245,27 +259,28 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 			if err != nil {
 				return fmt.Errorf("%q: %s", t.p, err)
 			}
-			err = t.f(w)
+			n, err := t.f(w)
 			if err != nil {
 				return fmt.Errorf("%q: %s", t.p, err)
 			}
+			numRows += n
 		}
 		return nil
 	})
 	if err != nil {
-		l.Error(ctx, "err", err)
+		fail(err)
 		return
 	}
 
 	err = z.Close()
 	if err != nil {
-		l.Error(ctx, "err", err)
+		fail(err)
 		return
 	}
 
 	err = fp.Sync() // Ensure stat is correct.
 	if err != nil {
-		l.Error(ctx, err)
+		fail(err)
 		return
 	}
 	stat, err := fp.Stat()
@@ -280,22 +295,19 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 
 	err = fp.Close()
 	if err != nil {
-		l.Error(ctx, "err", err)
+		fail(err)
 		return
 	}
 
 	hash, err := zcrypto.HashFile(e.Path)
 	e.Hash = &hash
 	if err != nil {
-		l.Error(ctx, err)
+		fail(err)
 		return
 	}
 
-	now := ztime.Now(ctx)
-	err = zdb.Exec(ctx, `update exports set
-		finished_at=$1, num_rows=$2, size=$3, hash=$4, last_hit_id=$5
-		where export_id=$6`,
-		&now, e.NumRows, e.Size, e.Hash, e.LastHitID, e.ID)
+	e.FinishedAt = new(ztime.Now(ctx))
+	err = zdb.Update(ctx, e, "finished_at", "num_rows", "size", "hash", "last_hit_id")
 	if err != nil {
 		l.Error(ctx, err)
 	}
@@ -314,35 +326,37 @@ func (e *Export) RunJSON(ctx context.Context, fp *os.File, mailUser bool) {
 	}
 }
 
-func queryToJSON[T any](ctx context.Context, w io.Writer, q string, params ...any) error {
+func queryToJSON[T any](ctx context.Context, w io.Writer, q string, params ...any) (int, error) {
 	rows, err := zdb.Query(ctx, "/* ExportJSON */\n"+q, params...)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rows.Close()
+	n := 0
 	for rows.Next() {
 		if rows.Err() != nil {
-			return rows.Err()
+			return n, rows.Err()
 		}
 		var t T
 		err := rows.StructScan(&t)
 		if err != nil {
-			return err
+			return n, err
 		}
 		j, err := json.Marshal(t)
 		if err != nil {
-			return err
+			return n, err
 		}
 		_, err = w.Write(j)
 		if err != nil {
-			return err
+			return n, err
 		}
 		_, err = w.Write([]byte{'\n'})
 		if err != nil {
-			return err
+			return n, err
 		}
+		n++
 	}
-	return nil
+	return n, rows.Err()
 }
 
 func ImportJSON(ctx context.Context, tmp string, replace, email bool) (*time.Time, error) {
@@ -351,18 +365,11 @@ func ImportJSON(ctx context.Context, tmp string, replace, email bool) (*time.Tim
 	l := log.Module("import").With("site", site.ID, "replace", replace)
 	l.Info(ctx, "import started")
 
-	if replace {
-		err := site.DeleteAll(ctx)
-		if err != nil {
-			l.Error(ctx, err)
-			return nil, errors.Wrap(err, "ImportJSON")
-		}
-	}
-
 	zipf, err := zip.OpenReader(tmp)
 	if err != nil {
 		return nil, errors.Wrap(err, "ImportJSON")
 	}
+	defer zipf.Close()
 
 	// We allow any directory name to be present in the .zip (or completely
 	// omitting it) and we want to import data before stats, so we need to split
@@ -390,10 +397,9 @@ func ImportJSON(ctx context.Context, tmp string, replace, email bool) (*time.Tim
 				if err != nil {
 					return nil, guru.Errorf(400, "reading info.json: %s", err)
 				}
-				defer fp.Close()
-
 				var info ExportInfo
 				err = json.NewDecoder(fp).Decode(&info)
+				fp.Close()
 				if err != nil {
 					return nil, guru.Errorf(400, "reading info.json: %s", err)
 				}
@@ -411,6 +417,14 @@ func ImportJSON(ctx context.Context, tmp string, replace, email bool) (*time.Tim
 			"location_stats.jsonl", "size_stats.jsonl", "language_stats.jsonl", "hit_stats.jsonl"}
 		if m := zslice.Difference(want, slices.Collect(maps.Keys(have))); len(m) > 0 {
 			return nil, guru.Errorf(400, "files are missing from the export .zip file: %s", m)
+		}
+	}
+
+	if replace {
+		err := site.DeleteAll(ctx)
+		if err != nil {
+			l.Error(ctx, err)
+			return nil, errors.Wrap(err, "ImportJSON")
 		}
 	}
 
@@ -442,7 +456,10 @@ func ImportJSON(ctx context.Context, tmp string, replace, email bool) (*time.Tim
 		}
 	}
 
-	if imp.firstHitAt.Equal(site.FirstHitAt) {
+	if imp.firstHitAt.IsZero() || imp.firstHitAt.Equal(site.FirstHitAt) {
+		return nil, nil
+	}
+	if !replace && !site.FirstHitAt.IsZero() && !imp.firstHitAt.Before(site.FirstHitAt) {
 		return nil, nil
 	}
 	return &imp.firstHitAt, nil
@@ -574,74 +591,82 @@ func (imp *importerJSON) data(ctx context.Context, zipf *zip.ReadCloser, dataFil
 	)
 
 	for _, file := range dataFiles {
-		rc, err := zipf.Open(file)
-		if err != nil {
-			return fmt.Errorf("reading %q: %w", file, err)
-		}
-		t := tables[filepath.Base(file)]
-
-		b, err := zdb.NewBulkInsert(ctx, t.table, t.cols)
-		if err != nil {
-			return errors.Wrapf(err, "%q", t.table)
-		}
-		var (
-			bp     = &b
-			scan   = bufio.NewScanner(rc)
-			i      int
-			oldIDs = make([]int64, 0, 16)
-		)
-		if t.idcol != "" {
-			b.Returning(t.idcol)
-			// On ignore it won't return the ID column, so do a "fake update".
-			//
-			// TODO: on SQLite at least this will make the autoincrement
-			// skip an ID (has nothing to do with idcol being used here;
-			// happens on any column). See if we can avoid that.
-			b.OnConflict(`on conflict do update set ` + t.idcol + `=` + t.table + `.` + t.idcol)
-			if zdb.SQLDialect(ctx) == zdb.DialectPostgreSQL {
-				// PostgreSQL needs column list.
-				b.OnConflict(`on conflict (` + t.conflict + `) do update set ` + t.idcol + `=` + t.table + `.` + t.idcol)
-			}
-		} else { // Just for languages.
-			b.OnConflict(`on conflict do nothing`)
-		}
-		for scan.Scan() {
-			i++
-			line := scan.Bytes()
-			id, err := t.values(bp, line)
+		err := func() error {
+			rc, err := zipf.Open(file)
 			if err != nil {
-				return errors.Wrapf(err, "%q: line %d", t.table, i)
+				return fmt.Errorf("reading %q: %w", file, err)
 			}
-			oldIDs = append(oldIDs, id)
-		}
-		if scan.Err() != nil {
-			return fmt.Errorf("reading %q: %s", file, scan.Err())
-		}
-		err = b.Finish()
-		if err != nil {
-			return errors.Wrapf(err, "inserting %q", t.table)
-		}
+			defer rc.Close()
 
-		for i, id := range b.Returned() {
-			if len(id) != 1 {
-				return fmt.Errorf("incorrect returned columns for %s: %#v", t.table, id)
+			t := tables[filepath.Base(file)]
+
+			b, err := zdb.NewBulkInsert(ctx, t.table, t.cols)
+			if err != nil {
+				return errors.Wrapf(err, "%q", t.table)
 			}
-			n, ok := id[0].(int64)
-			if !ok {
-				return fmt.Errorf("invalid return type for %s: %#v", t.table, id)
+			var (
+				bp     = &b
+				scan   = bufio.NewScanner(rc)
+				i      int
+				oldIDs = make([]int64, 0, 16)
+			)
+			if t.idcol != "" {
+				b.Returning(t.idcol)
+				// On ignore it won't return the ID column, so do a "fake update".
+				//
+				// TODO: on SQLite at least this will make the autoincrement
+				// skip an ID (has nothing to do with idcol being used here;
+				// happens on any column). See if we can avoid that.
+				b.OnConflict(`on conflict do update set ` + t.idcol + `=` + t.table + `.` + t.idcol)
+				if zdb.SQLDialect(ctx) == zdb.DialectPostgreSQL {
+					// PostgreSQL needs column list.
+					b.OnConflict(`on conflict (` + t.conflict + `) do update set ` + t.idcol + `=` + t.table + `.` + t.idcol)
+				}
+			} else { // Just for languages.
+				b.OnConflict(`on conflict do nothing`)
 			}
-			switch t.table {
-			case "paths":
-				imp.pathIDs[PathID(oldIDs[i])] = PathID(n)
-			case "refs":
-				imp.refIDs[RefID(oldIDs[i])] = RefID(n)
-			case "browsers":
-				imp.browserIDs[BrowserID(oldIDs[i])] = BrowserID(n)
-			case "systems":
-				imp.systemIDs[SystemID(oldIDs[i])] = SystemID(n)
-			case "campaigns":
-				imp.campaignIDs[CampaignID(oldIDs[i])] = CampaignID(n)
+			for scan.Scan() {
+				i++
+				line := scan.Bytes()
+				id, err := t.values(bp, line)
+				if err != nil {
+					return errors.Wrapf(err, "%q: line %d", t.table, i)
+				}
+				oldIDs = append(oldIDs, id)
 			}
+			if scan.Err() != nil {
+				return fmt.Errorf("reading %q: %s", file, scan.Err())
+			}
+			err = b.Finish()
+			if err != nil {
+				return errors.Wrapf(err, "inserting %q", t.table)
+			}
+
+			for i, id := range b.Returned() {
+				if len(id) != 1 {
+					return fmt.Errorf("incorrect returned columns for %s: %#v", t.table, id)
+				}
+				n, ok := id[0].(int64)
+				if !ok {
+					return fmt.Errorf("invalid return type for %s: %#v", t.table, id)
+				}
+				switch t.table {
+				case "paths":
+					imp.pathIDs[PathID(oldIDs[i])] = PathID(n)
+				case "refs":
+					imp.refIDs[RefID(oldIDs[i])] = RefID(n)
+				case "browsers":
+					imp.browserIDs[BrowserID(oldIDs[i])] = BrowserID(n)
+				case "systems":
+					imp.systemIDs[SystemID(oldIDs[i])] = SystemID(n)
+				case "campaigns":
+					imp.campaignIDs[CampaignID(oldIDs[i])] = CampaignID(n)
+				}
+			}
+			return nil
+		}()
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -771,62 +796,69 @@ func (imp *importerJSON) stats(ctx context.Context, zipf *zip.ReadCloser, statFi
 	}
 
 	for _, file := range statFiles {
-		rc, err := zipf.Open(file)
-		if err != nil {
-			return fmt.Errorf("reading %q: %s", file, err)
-		}
-		t, ok := tables[filepath.Base(file)]
-		if !ok {
-			return fmt.Errorf("no table for %q", filepath.Base(file))
-		}
-
-		b, err := t.tbl.Bulk(ctx)
-		if err != nil {
-			return errors.Wrapf(err, "%q", t.tbl.Table)
-		}
-		var (
-			bp   = &b
-			scan = bufio.NewScanner(rc)
-			i    int
-		)
-		for scan.Scan() {
-			i++
-			err := t.values(bp, scan.Bytes())
+		err := func() error {
+			rc, err := zipf.Open(file)
 			if err != nil {
-				return fmt.Errorf("%q:%d: %s", file, i, err)
+				return fmt.Errorf("reading %q: %s", file, err)
 			}
-		}
-		if scan.Err() != nil {
-			return fmt.Errorf("reading %q: %s", file, scan.Err())
-		}
-		if filepath.Base(file) == "hit_stats.jsonl" {
-			for _, hc := range hitCounts {
-				hitBulk.Values(site.ID, imp.pathIDs[hc.PathID], hc.Hour[:10]+" "+hc.Hour[11:19], hc.Count)
+			defer rc.Close()
+
+			t, ok := tables[filepath.Base(file)]
+			if !ok {
+				return fmt.Errorf("no table for %q", filepath.Base(file))
 			}
-			// Need to join errors from both bulk inserters, as one of them may
-			// error which will cause the other to just issue "current
-			// transaction is aborted"-errors.
+
+			b, err := t.tbl.Bulk(ctx)
+			if err != nil {
+				return errors.Wrapf(err, "%q", t.tbl.Table)
+			}
 			var (
-				errs    = slices.Concat(errors.Unjoin(b.Finish()), errors.Unjoin(hitBulk.Finish()))
-				newerrs = make([]error, 0, len(errs))
+				bp   = &b
+				scan = bufio.NewScanner(rc)
+				i    int
 			)
-			for _, e := range errs {
-				if sErr, ok := errors.AsType[interface {
-					Error() string
-					SQLState() string
-				}](e); ok && sErr.SQLState() != "25P02" {
-					newerrs = append(newerrs, e)
+			for scan.Scan() {
+				i++
+				err := t.values(bp, scan.Bytes())
+				if err != nil {
+					return fmt.Errorf("%q:%d: %s", file, i, err)
 				}
 			}
-			if len(newerrs) > 0 {
-				return errors.Join(newerrs...)
+			if scan.Err() != nil {
+				return fmt.Errorf("reading %q: %s", file, scan.Err())
 			}
-			// Everything was filtered (should never happen, but be safe).
-			return errors.Join(errs...)
-		} else {
+			if filepath.Base(file) == "hit_stats.jsonl" {
+				for _, hc := range hitCounts {
+					hitBulk.Values(site.ID, imp.pathIDs[hc.PathID], hc.Hour[:10]+" "+hc.Hour[11:19], hc.Count)
+				}
+				// Need to join errors from both bulk inserters, as one of them may
+				// error which will cause the other to just issue "current
+				// transaction is aborted"-errors.
+				var (
+					errs    = slices.Concat(errors.Unjoin(b.Finish()), errors.Unjoin(hitBulk.Finish()))
+					newerrs = make([]error, 0, len(errs))
+				)
+				for _, e := range errs {
+					if sErr, ok := errors.AsType[interface {
+						Error() string
+						SQLState() string
+					}](e); ok && sErr.SQLState() != "25P02" {
+						newerrs = append(newerrs, e)
+					}
+				}
+				if len(newerrs) > 0 {
+					return errors.Join(newerrs...)
+				}
+				// Everything was filtered (should never happen, but be safe).
+				return errors.Join(errs...)
+			}
 			if err := b.Finish(); err != nil {
 				return fmt.Errorf("inserting %q: %s", file, err)
 			}
+			return nil
+		}()
+		if err != nil {
+			return err
 		}
 	}
 	return nil

@@ -401,3 +401,119 @@ func TestStatsByRef(t *testing.T) {
 		t.Error(d)
 	}
 }
+
+func TestStatsByRefPagination(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.Now(ctx)
+	rng := ztime.NewRange(now.Add(-1 * time.Hour)).To(now.Add(1 * time.Hour))
+
+	gctest.StoreHits(ctx, t, false,
+		Hit{Path: "/a", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+		Hit{Path: "/a", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+		Hit{Path: "/a", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+		Hit{Path: "/b", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+		Hit{Path: "/b", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+		Hit{Path: "/c", Ref: "https://example.com", FirstVisit: true, CreatedAt: now},
+	)
+
+	var page1 HitStats
+	if err := page1.ListTopRef(ctx, "example.com", rng, PathFilter{}, 2, 0); err != nil {
+		t.Fatal(err)
+	}
+	want1 := `{"more": true, "stats": [{"count": 3, "name": "/a"}, {"count": 2, "name": "/b"}]}`
+	if d := ztest.Diff(zjson.MustMarshalString(page1), want1, ztest.DiffJSON); d != "" {
+		t.Error("page1:", d)
+	}
+
+	var page2 HitStats
+	if err := page2.ListTopRef(ctx, "example.com", rng, PathFilter{}, 2, 2); err != nil {
+		t.Fatal(err)
+	}
+	want2 := `{"more": false, "stats": [{"count": 1, "name": "/c"}]}`
+	if d := ztest.Diff(zjson.MustMarshalString(page2), want2, ztest.DiffJSON); d != "" {
+		t.Error("page2:", d)
+	}
+}
+
+func TestListTopRefsPagination(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.Now(ctx)
+	rng := ztime.NewRange(now.Add(-1 * time.Hour)).To(now.Add(1 * time.Hour))
+
+	hits := make([]Hit, 45)
+	for i := range hits {
+		hits[i] = Hit{
+			Path:       "/a",
+			Ref:        "https://ref" + strings.Repeat("a", i%5) + "-" + string(rune('a'+i/26)) + string(rune('a'+i%26)) + ".example",
+			FirstVisit: true,
+			CreatedAt:  now,
+		}
+	}
+	gctest.StoreHits(ctx, t, false, hits...)
+
+	var have HitStats
+	if err := have.ListTopRefs(ctx, rng, PathFilter{}, 10, 40); err != nil {
+		t.Fatal(err)
+	}
+	if len(have.Stats) != 5 {
+		t.Fatalf("got %d refs at offset 40, want 5", len(have.Stats))
+	}
+	if have.More {
+		t.Errorf("got More=true, want false")
+	}
+}
+
+func TestListSizesLargeAndNegative(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.Now(ctx)
+	rng := ztime.NewRange(now).To(now)
+
+	gctest.StoreHits(ctx, t, false,
+		Hit{CreatedAt: now, Path: "/large", FirstVisit: true},
+	)
+	day := now.Format("2006-01-02")
+	siteID := MustGetSite(ctx).ID
+	for _, w := range []int{40000, 120000, -500} {
+		err := zdb.Exec(ctx,
+			`insert into size_stats (site_id, path_id, day, width, count) values (?, ?, ?, ?, ?)`,
+			siteID, 1, day, w, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var sizes HitStats
+	if err := sizes.ListSizes(ctx, rng, PathFilter{}, false); err != nil {
+		t.Fatal(err)
+	}
+	counts := make(map[string]int, len(sizes.Stats))
+	for _, st := range sizes.Stats {
+		counts[st.ID] = st.Count
+	}
+	if counts["phone"] != 0 || counts["desktophd"] != 2 || counts["unknown"] != 2 {
+		t.Errorf("unexpected bucket counts: %+v (want phone=0 desktophd=2 unknown=2)", counts)
+	}
+
+	var hd HitStats
+	if err := hd.ListSize(ctx, "desktophd", rng, PathFilter{}, 10, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(hd.Stats) != 2 {
+		t.Fatalf("ListSize(desktophd): got %d rows, want 2: %+v", len(hd.Stats), hd.Stats)
+	}
+
+	var unk HitStats
+	if err := unk.ListSize(ctx, "unknown", rng, PathFilter{}, 10, 0); err != nil {
+		t.Fatal(err)
+	}
+	if len(unk.Stats) != 2 {
+		t.Fatalf("ListSize(unknown): got %d rows, want 2: %+v", len(unk.Stats), unk.Stats)
+	}
+	totalUnk := 0
+	for _, st := range unk.Stats {
+		totalUnk += st.Count
+	}
+	if totalUnk != counts["unknown"] {
+		t.Errorf("ListSize(unknown) count sum = %d, want %d", totalUnk, counts["unknown"])
+	}
+}

@@ -158,7 +158,7 @@
 			<td>{{$e.StartFromHitID}}</td>
 			<td>{{if $e.LastHitID}}{{$e.LastHitID}}{{end}}</td>
 
-			<td>{{if $e.NumRows}}{{$e.Size}}M; {{nformat $e.NumRows $.User}} rows{{end}}</td>
+			<td>{{if $e.Size}}{{$e.Size}}M{{if $e.NumRows}}; {{nformat $e.NumRows $.User}} rows{{end}}{{else if $e.NumRows}}{{nformat $e.NumRows $.User}} rows{{end}}</td>
 			<td>{{$e.Format}}</td>
 			<td class="hash"><input style="width: 8em" value="{{$e.Hash}}"></td>
 			<td>
