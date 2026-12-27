@@ -129,10 +129,18 @@ func (t APIToken) FormatPermissions() string {
 var _ zdb.Defaulter = &APIToken{}
 
 func (t *APIToken) Defaults(ctx context.Context) {
-	t.SiteID = MustGetSite(ctx).IDOrParent()
-	t.UserID = MustGetUser(ctx).ID
-	t.Token = zcrypto.Secret256()
-	t.CreatedAt = ztime.Now(ctx)
+	if t.SiteID == 0 {
+		t.SiteID = MustGetSite(ctx).IDOrParent()
+	}
+	if t.UserID == 0 {
+		t.UserID = MustGetUser(ctx).ID
+	}
+	if t.Token == "" {
+		t.Token = zcrypto.Secret256()
+	}
+	if t.CreatedAt.IsZero() {
+		t.CreatedAt = ztime.Now(ctx)
+	}
 }
 
 var _ zdb.Validator = &APIToken{}
@@ -141,7 +149,7 @@ func (t *APIToken) Validate(ctx context.Context) error {
 	v := NewValidate(ctx)
 	v.Required("name", t.Name)
 	v.Required("site_id", t.SiteID)
-	v.Required("user_id", t.SiteID)
+	v.Required("user_id", t.UserID)
 	v.Required("token", t.Token)
 	if t.Permissions == 1 {
 		v.Append("permissions", z18n.T(ctx, "validate/need-one|must select at least one"))

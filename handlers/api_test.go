@@ -976,3 +976,54 @@ func TestAPIStatsDetail(t *testing.T) {
 		})
 	}
 }
+
+func TestAPIAuthTouchWithoutUserInContext(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.FromString("2020-06-18 12:13:14")
+	ctx = ztime.WithNow(ctx, now)
+
+	token := goatcounter.APIToken{
+		SiteID:      Site(ctx).ID,
+		UserID:      User(ctx).ID,
+		Name:        "touch-test",
+		Permissions: goatcounter.APIPermStats,
+		Sites:       goatcounter.SiteIDs{-1},
+	}
+	err := token.Insert(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantUserID := token.UserID
+	wantToken := token.Token
+
+	// Production API requests arrive with no User in the request context;
+	// auth() must touch last_used_at without zeroing token.UserID.
+	call := func(at time.Time) {
+		t.Helper()
+		reqCtx := ztime.WithNow(goatcounter.WithUser(ctx, nil), at)
+		r, rr := newTest(reqCtx, "GET", "/api/v0/stats/total?start=2020-06-17&end=2020-06-19", nil)
+		r.Header.Set("Authorization", "Bearer "+wantToken)
+
+		newBackend(reqCtx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 200)
+
+		var got goatcounter.APIToken
+		if err := got.ByID(ctx, token.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got.UserID != wantUserID {
+			t.Fatalf("UserID changed: got %d, want %d", got.UserID, wantUserID)
+		}
+		if got.Token != wantToken {
+			t.Fatalf("Token changed: got %q, want %q", got.Token, wantToken)
+		}
+		if got.LastUsedAt == nil || !got.LastUsedAt.Equal(at) {
+			t.Fatalf("LastUsedAt = %v, want %v", got.LastUsedAt, at)
+		}
+	}
+
+	// First call: last_used_at is NULL.
+	call(now)
+	// Follow-up call >24h later triggers Touch() again.
+	call(now.Add(25 * time.Hour))
+}
