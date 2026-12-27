@@ -36,13 +36,7 @@ type vcounter struct{ files fs.FS }
 
 func (h vcounter) mount(r chi.Router) {
 	// This relies on e.g. Varnish for more extended caching.
-	c := r.With(middleware.Compress(2), func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "public")
-			w.Header().Set("Expires", ztime.Now(r.Context()).Add(4*time.Hour).Format(time.RFC1123Z))
-			next.ServeHTTP(w, r)
-		})
-	})
+	c := r.With(middleware.Compress(2))
 
 	c.Get("/counter/*", zhttp.Wrap(h.counter))
 }
@@ -106,11 +100,14 @@ type vcache struct {
 	// I think we want GetWithExpired() to just return stale content, too?
 	// Anyway, for now waste a bit of memory.
 	created time.Time
+	expires time.Time
 }
 
 var (
-	vcounterCache  = zcache.New[string, vcache](time.Hour*4, time.Hour*8)
-	vcounterUpdate = zcache.New[string, struct{}](zcache.NoExpiration, zcache.NoExpiration)
+	vcounterTTL         = 4 * time.Hour
+	vcounterNotFoundTTL = 5 * time.Minute
+	vcounterCache       = zcache.New[string, vcache](vcounterTTL, time.Hour*8)
+	vcounterUpdate      = zcache.New[string, struct{}](zcache.NoExpiration, zcache.NoExpiration)
 )
 
 func (h vcounter) get(ctx context.Context, path, ext string, q url.Values, total bool) (bool, []byte, string, error) {
@@ -273,23 +270,29 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 	// "cache buster" URL params so can't use all of r.URL.
 	cachekey := strconv.FormatInt(int64(site.ID), 10) + "-" + path + "." + ext + "-" + q.Get("start") + "-" + q.Get("end")
 
-	getcount := func() (vcache, error) {
-		notfound, out, ct, err := h.get(r.Context(), path, ext, q, total)
+	getcount := func(ctx context.Context) (vcache, error) {
+		notfound, out, ct, err := h.get(ctx, path, ext, q, total)
 		if err != nil {
 			return vcache{}, err
 		}
-		c := vcache{out: out, ct: ct, created: time.Now(), notfound: notfound}
+		ttl := vcounterTTL
+		if notfound {
+			ttl = vcounterNotFoundTTL
+		}
+		now := time.Now()
+		c := vcache{out: out, ct: ct, created: now, expires: now.Add(ttl), notfound: notfound}
 
-		vcounterCache.Set(cachekey, c)
+		vcounterCache.SetWithExpire(cachekey, c, ttl)
 		return c, nil
-
 	}
 	send := func(c vcache) error {
 		w.Header().Set("Content-Type", c.ct)
 		if c.ct == "application/json" {
 			w.Header().Set("Access-Control-Allow-Origin", "*")
 		}
-		w.Header().Set("Age", strconv.Itoa(int(time.Since(c.created).Seconds())))
+		w.Header().Set("Cache-Control", "public")
+		w.Header().Set("Expires", c.expires.UTC().Format(time.RFC1123Z))
+		w.Header().Set("Age", strconv.Itoa(max(0, int(time.Since(c.created).Seconds()))))
 		if c.notfound {
 			w.WriteHeader(404)
 		}
@@ -303,16 +306,19 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 		if expired {
 			if _, ok := vcounterUpdate.Get(cachekey); !ok {
 				vcounterUpdate.Set(cachekey, struct{}{})
+				bgCtx := context.WithoutCancel(r.Context())
 				go func() {
 					defer vcounterUpdate.Delete(cachekey)
-					getcount()
+					ctx, cancel := context.WithTimeout(bgCtx, time.Minute)
+					defer cancel()
+					getcount(ctx)
 				}()
 			}
 		}
 		return send(cached)
 	}
 
-	c, err := getcount()
+	c, err := getcount(r.Context())
 	if err != nil {
 		return err
 	}
