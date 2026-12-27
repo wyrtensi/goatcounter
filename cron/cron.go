@@ -108,9 +108,16 @@ func Start(ctx context.Context) {
 	}
 }
 
-func Stop() error {
+// StopTickers prevents scheduled cron goroutines from starting new tasks
+// without waiting on or resetting bgrun. Call Stop after draining shutdown
+// tasks.
+func StopTickers() {
 	stopped.Set(1)
 	started.Set(0)
+}
+
+func Stop() error {
+	StopTickers()
 	bgrun.Wait("")
 	bgrun.Reset()
 	return nil
@@ -121,12 +128,12 @@ func TaskDataRetention() error  { return bgrun.RunTask("cron:dataRetention") }
 func TaskVacuumOldSites() error { return bgrun.RunTask("cron:vacuumDeleted") }
 func TaskACME() error           { return bgrun.RunTask("cron:renewACME") }
 func TaskSessions() error       { return bgrun.RunTask("cron:sessions") }
-func TaskEmailReports() error   { return bgrun.RunTask("cron:emailReports") }
+func TaskEmailReports() error   { return bgrun.RunTask("cron:EmailReports") }
 func TaskPersistAndStat() error { return bgrun.RunTask("cron:persistAndStat") }
 func WaitOldExports()           { bgrun.Wait("cron:oldExports") }
 func WaitDataRetention()        { bgrun.Wait("cron:dataRetention") }
 func WaitVacuumOldSites()       { bgrun.Wait("cron:vacuumDeleted") }
 func WaitACME()                 { bgrun.Wait("cron:renewACME") }
 func WaitSessions()             { bgrun.Wait("cron:sessions") }
-func WaitEmailReports()         { bgrun.Wait("cron:emailReports") }
+func WaitEmailReports()         { bgrun.Wait("cron:EmailReports") }
 func WaitPersistAndStat()       { bgrun.Wait("cron:persistAndStat") }

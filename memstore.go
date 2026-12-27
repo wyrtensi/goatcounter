@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
@@ -141,7 +142,7 @@ func (m *ms) StoreSessions(db zdb.DB) {
 	}
 
 	err = db.Exec(context.Background(),
-		`insert into store (key, value) values ('session', $1)`, d)
+		`insert into store (key, value) values ('session', $1) on conflict (key) do update set value=excluded.value`, d)
 	if err != nil {
 		memlog.Error(context.Background(), err)
 	}
@@ -230,9 +231,10 @@ func (m *ms) Persist(ctx context.Context) ([]Hit, error) {
 			newHits = append(newHits, h)
 
 			if !h.NoStore {
-				var w *float64
+				var w *int
 				if len(h.Size) > 0 {
-					w = &h.Size[0]
+					wi := int(math.Round(h.Size[0]))
+					w = &wi
 				}
 				ins.Values(h.Site, h.PathID, h.RefID, h.BrowserID, h.SystemID, w, h.Location,
 					h.Language, h.CreatedAt.Round(time.Second), h.Session, h.FirstVisit, h.CampaignID)
@@ -244,7 +246,18 @@ func (m *ms) Persist(ctx context.Context) ([]Hit, error) {
 	if err := bot.Finish(); err != nil {
 		memlog.Errorf(ctx, "storing bots: %s", err)
 	}
-	return newHits, ins.Finish()
+	if err := ins.Finish(); err != nil {
+		for i := range newHits {
+			newHits[i].noProcess = true
+		}
+		m.hitMu.Lock()
+		if len(m.hits)+len(newHits) <= 100000 {
+			m.hits = append(newHits, m.hits...)
+		}
+		m.hitMu.Unlock()
+		return nil, err
+	}
+	return newHits, nil
 }
 
 func (m *ms) processHit(ctx context.Context, h *Hit) bool {

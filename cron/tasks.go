@@ -23,6 +23,7 @@ func oldExports(ctx context.Context) error {
 	if err != nil {
 		return errors.Errorf("cron.oldExports: %w", err)
 	}
+	defer d.Close()
 
 	files, err := d.Readdirnames(-1)
 	if err != nil {
@@ -212,7 +213,11 @@ func vacuumDeleted(ctx context.Context) error {
 	for _, s := range sites {
 		log.Module("vacuum").Infof(ctx, "vacuum site %s/%d", s.Code, s.ID)
 		err := zdb.TX(ctx, func(ctx context.Context) error {
-			for _, t := range []string{"hits", "paths",
+			err := zdb.Exec(ctx, fmt.Sprintf(`delete from filter_paths where filter_id in (select filter_id from filters where site_id=%d)`, s.ID))
+			if err != nil {
+				return errors.Errorf("filter_paths: %w", err)
+			}
+			for _, t := range []string{"hits", "bots", "paths", "campaigns", "filters",
 				"hit_counts", "ref_counts",
 				"browser_stats", "system_stats", "location_stats", "language_stats", "size_stats",
 				"campaign_stats", "exports", "api_tokens", "users", "sites"} {

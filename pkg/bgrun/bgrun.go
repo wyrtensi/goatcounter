@@ -21,7 +21,8 @@ type (
 		task      task
 		wg        sync.WaitGroup
 		num       int
-		instances []*jobInstance
+		nextID    uint64
+		instances map[uint64]*jobInstance
 	}
 	jobInstance struct {
 		from    string
@@ -162,16 +163,21 @@ func (r *Runner) run(name string, fun func(context.Context) error) error {
 		t = task{name: name}
 	}
 	if !ok {
-		j = &job{task: t}
+		j = &job{
+			task:      t,
+			instances: make(map[uint64]*jobInstance),
+		}
 		r.jobs[name] = j
 	}
 
-	i := len(j.instances)
-	inst := jobInstance{
+	id := j.nextID
+	j.nextID++
+	inst := &jobInstance{
 		started: time.Now(),
 		from:    loc(r.depth),
 	}
-	j.instances = append(j.instances, &inst)
+	j.instances[id] = inst
+	j.num++
 
 	j.wg.Add(1)
 	go func() {
@@ -189,7 +195,7 @@ func (r *Runner) run(name string, fun func(context.Context) error) error {
 				r.hist = r.hist[len(r.hist)-r.maxHist:]
 			}
 
-			j.instances[i] = nil
+			delete(j.instances, id)
 			j.num--
 			r.mu.Unlock()
 			j.wg.Done()
@@ -296,13 +302,11 @@ func (r *Runner) Running() []Job {
 	l := make([]Job, 0, len(r.jobs))
 	for _, j := range r.jobs {
 		for _, inst := range j.instances {
-			if inst != nil {
-				l = append(l, Job{
-					Task:    j.task.name,
-					Started: inst.started,
-					From:    inst.from,
-				})
-			}
+			l = append(l, Job{
+				Task:    j.task.name,
+				Started: inst.started,
+				From:    inst.from,
+			})
 		}
 	}
 	sort.Slice(l, func(i, j int) bool { return l[i].Started.Before(l[j].Started) })

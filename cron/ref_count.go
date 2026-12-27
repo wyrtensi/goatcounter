@@ -2,7 +2,6 @@ package cron
 
 import (
 	"context"
-	"strconv"
 
 	"zgo.at/errors"
 	"zgo.at/goatcounter/v2"
@@ -11,32 +10,26 @@ import (
 
 func updateRefCounts(ctx context.Context, hits []goatcounter.Hit) error {
 	err := zdb.TX(ctx, func(ctx context.Context) error {
-		// Group by day + pathID + ref.
-		type gt struct {
-			total  int
+		// Group by hour + pathID + ref.
+		type key struct {
 			hour   string
 			pathID goatcounter.PathID
 			refID  goatcounter.RefID
 		}
-		grouped := map[string]gt{}
+		grouped := map[key]int{}
 		for _, h := range hits {
 			if h.Bot > 0 {
 				continue
 			}
 
-			hour := h.CreatedAt.Format("2006-01-02 15:00:00")
-			k := hour + strconv.Itoa(int(h.PathID)) + strconv.Itoa(int(h.RefID))
-			v := grouped[k]
-			if v.total == 0 {
-				v.hour = hour
-				v.pathID = h.PathID
-				v.refID = h.RefID
+			k := key{
+				hour:   h.CreatedAt.Format("2006-01-02 15:00:00"),
+				pathID: h.PathID,
+				refID:  h.RefID,
 			}
-
 			if h.FirstVisit {
-				v.total += 1
+				grouped[k]++
 			}
-			grouped[k] = v
 		}
 
 		ins, err := goatcounter.Tables.RefCounts.Bulk(ctx)
@@ -45,9 +38,9 @@ func updateRefCounts(ctx context.Context, hits []goatcounter.Hit) error {
 		}
 
 		siteID := goatcounter.MustGetSite(ctx).ID
-		for _, v := range grouped {
-			if v.total > 0 {
-				ins.Values(siteID, v.pathID, v.hour, v.refID, v.total)
+		for k, total := range grouped {
+			if total > 0 {
+				ins.Values(siteID, k.pathID, k.hour, k.refID, total)
 			}
 		}
 		return ins.Finish()

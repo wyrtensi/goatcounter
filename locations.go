@@ -107,7 +107,19 @@ func (l Location) LookupIP(ctx context.Context, ip string) string {
 }
 
 func (l *Location) insert(ctx context.Context) (err error) {
-	err = zdb.Insert(ctx, l)
+	// Use ON CONFLICT DO NOTHING instead of relying on ErrUnique so a
+	// concurrent insert does not abort an enclosing PostgreSQL transaction.
+	err = zdb.Exec(ctx,
+		`insert into locations (country, region, country_name, region_name)
+		values ($1, $2, $3, $4)
+		on conflict (iso_3166_2) do nothing`,
+		l.Country, l.Region, l.CountryName, l.RegionName)
+	if err != nil {
+		return err
+	}
+	err = zdb.Get(ctx, l,
+		`select * from locations where country = $1 and region = $2`,
+		l.Country, l.Region)
 	if err != nil {
 		return err
 	}

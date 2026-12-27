@@ -1,6 +1,7 @@
 package goatcounter_test
 
 import (
+	"math"
 	"net/url"
 	"testing"
 
@@ -109,6 +110,10 @@ func TestHitDefaultsPath(t *testing.T) {
 		{"/web/20190820072242/https://arp242.net?a=b", "/?a=b"},
 		{"/web/20190820072242/https://arp242.net?a=b&c=d", "/?a=b&c=d"},
 		{"/web/20200104233523/https://www.arp242.net/many/more/slashes", "/many/more/slashes"},
+		{"/web/20200104233523/http://www.arp242.net/tmux.html", "/tmux.html"},
+		{"/web/2026", "/web/2026"},
+		{"/web/2026/04/my-post", "/web/2026/04/my-post"},
+		{"/web/20200104233523/not-a-url", "/web/20200104233523/not-a-url"},
 		{"/web/assets/images/social-github.svg", "/web/assets/images/social-github.svg"},
 	}
 
@@ -122,6 +127,39 @@ func TestHitDefaultsPath(t *testing.T) {
 			if h.Path != tt.wantPath {
 				t.Fatalf("wrong Path\nout:  %#v\nwant: %#v\n",
 					h.Path, tt.wantPath)
+			}
+		})
+	}
+}
+
+func TestHitValidateSize(t *testing.T) {
+	ctx := gctest.DB(t)
+	tests := []struct {
+		name    string
+		size    Floats
+		wantErr bool
+	}{
+		{"valid", Floats{1920, 1080, 1}, false},
+		{"zero", Floats{0}, false},
+		{"nan", Floats{math.NaN()}, true},
+		{"pos-inf", Floats{math.Inf(1)}, true},
+		{"neg-inf", Floats{math.Inf(-1)}, true},
+		{"negative", Floats{-1}, true},
+		{"too-large", Floats{math.MaxInt32 + 1}, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := Hit{Path: "/x", Size: tt.size}
+			if err := h.Defaults(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			err := h.Validate(ctx, true)
+			if tt.wantErr && err == nil {
+				t.Fatalf("expected error for size %v", tt.size)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error for size %v: %v", tt.size, err)
 			}
 		})
 	}

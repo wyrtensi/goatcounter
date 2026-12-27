@@ -64,13 +64,13 @@ func (p *Path) ByPath(ctx context.Context, path string) error {
 func (p *Path) GetOrInsert(ctx context.Context) error {
 	site := MustGetSite(ctx)
 	title := p.Title
-	k := strconv.Itoa(int(site.ID)) + p.Path
+	k := strconv.Itoa(int(site.ID)) + "\x00" + p.Path
 	c, ok := cachePaths(ctx).Get(k)
 	if ok {
 		*p = c
 		cachePaths(ctx).Touch(k)
 
-		err := p.updateTitle(ctx, p.Title, title)
+		err := p.updateTitle(ctx, k, p.Title, title)
 		if err != nil {
 			log.Error(ctx, err, "path_id", p.ID, "title", title)
 		}
@@ -91,7 +91,7 @@ func (p *Path) GetOrInsert(ctx context.Context) error {
 		return errors.Errorf("Path.GetOrInsert select: %w", err)
 	}
 	if err == nil {
-		err := p.updateTitle(ctx, p.Title, title)
+		err := p.updateTitle(ctx, k, p.Title, title)
 		if err != nil {
 			log.Error(ctx, err, "path_id", p.ID, "title", title)
 		}
@@ -128,7 +128,7 @@ func (p *Path) GetOrInsert(ctx context.Context) error {
 	return nil
 }
 
-func (p Path) updateTitle(ctx context.Context, currentTitle, newTitle string) error {
+func (p *Path) updateTitle(ctx context.Context, cacheKey, currentTitle, newTitle string) error {
 	if newTitle == currentTitle {
 		return nil
 	}
@@ -158,6 +158,8 @@ func (p Path) updateTitle(ctx context.Context, currentTitle, newTitle string) er
 			if err != nil {
 				return errors.Wrap(err, "Paths.updateTitle")
 			}
+			p.Title = t
+			cachePaths(ctx).Set(cacheKey, *p)
 			cacheChangedTitles(ctx).Delete(k)
 			break
 		}
@@ -244,6 +246,9 @@ func (p Path) Merge(ctx context.Context, paths Paths) error {
 				"in":      db2.In(ctx),
 			})
 	})
+	if err == nil {
+		MustGetSite(ctx).ClearCache(ctx, true)
+	}
 	return errors.Wrapf(err, "Path.Merge(%d, %v)", p.ID, pathIDs)
 }
 

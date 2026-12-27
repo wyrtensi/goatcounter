@@ -18,7 +18,7 @@ type UserAgent struct {
 
 func (p *UserAgent) GetOrInsert(ctx context.Context) error {
 	shortUA := gadget.ShortenUA(p.UserAgent)
-	c, ok := cacheUA(ctx).Get(p.UserAgent)
+	c, ok := cacheUA(ctx).Get(shortUA)
 	if ok {
 		*p = c
 		cacheUA(ctx).Touch(shortUA)

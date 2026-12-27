@@ -2,6 +2,8 @@ package goatcounter
 
 import (
 	"context"
+	"strconv"
+	"strings"
 
 	"zgo.at/errors"
 	"zgo.at/zdb"
@@ -41,18 +43,20 @@ func (c *Campaign) Insert(ctx context.Context) error {
 }
 
 func (c *Campaign) ByName(ctx context.Context, name string) error {
-	k := c.Name
+	siteID := MustGetSite(ctx).ID
+	k := strconv.Itoa(int(siteID)) + "\x00" + strings.ToLower(name)
 	if cc, ok := cacheCampaigns(ctx).Get(k); ok {
 		*c = *cc
 		return nil
 	}
 
 	err := zdb.Get(ctx, c, `select * from campaigns where site_id=? and lower(name)=lower(?)`,
-		MustGetSite(ctx).ID, name)
+		siteID, name)
 	if err != nil {
 		return errors.Wrap(err, "Campaign.ByName")
 	}
 
-	cacheCampaigns(ctx).Set(k, c)
+	cp := *c
+	cacheCampaigns(ctx).Set(k, &cp)
 	return nil
 }

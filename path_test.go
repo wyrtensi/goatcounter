@@ -51,4 +51,17 @@ func TestPathsUpdateTitle(t *testing.T) {
 		t.Fatalf("wrong ID: %d", p2.ID)
 	}
 	wantTitle("new")
+	if p2.Title != "new" {
+		t.Errorf("expected updated title in returned path: want %q, got %q", "new", p2.Title)
+	}
+
+	// Subsequent lookup must return the updated cached title.
+	p3 := Path{Path: "/x", Title: "new"}
+	err = p3.GetOrInsert(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p3.Title != "new" {
+		t.Errorf("expected updated title in cache: want %q, got %q", "new", p3.Title)
+	}
 }

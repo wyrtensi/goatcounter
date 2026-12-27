@@ -373,11 +373,15 @@ func cmdServe(f zli.Flags, ready chan<- struct{}, stop chan struct{}, saas bool)
 		os.Exit(99) // TODO: zli.Exit?
 	}()
 
+	cron.StopTickers()
+
 	bgrun.RunFunction("shutdown", func() {
+		cron.WaitPersistAndStat()
 		err := cron.TaskPersistAndStat()
 		if err != nil {
 			log.Error(ctx, err)
 		}
+		cron.WaitPersistAndStat()
 		goatcounter.Memstore.StoreSessions(db)
 	})
 
@@ -401,6 +405,8 @@ func cmdServe(f zli.Flags, ready chan<- struct{}, stop chan struct{}, saas bool)
 		}
 	}
 	fmt.Fprintln(zli.Stdout)
+	// Stop cron after draining shutdown tasks because cron.Stop resets bgrun.
+	cron.Stop()
 	return nil
 }
 
@@ -529,23 +535,31 @@ func setupRatelimits(v *zvalidate.Validator, ratelimit string) handlers.Ratelimi
 			name, spec, _ := strings.Cut(r, ":")
 			v2.Required("-ratelimit.name", name)
 			nn := v2.Include("-ratelimit.name", name, []string{"count", "api", "api2", "api-count", "export", "login"})
+			if v2.HasErrors() {
+				v.Merge(v2)
+				continue
+			}
 			name = nn.(string)
 
 			if strings.TrimSpace(spec) == "none" {
 				h.Clear(name)
 				continue
-			} else {
-				reqs, secs, _ := strings.Cut(spec, "/")
+			}
 
-				v2.Required("-ratelimit.requests", reqs)
-				v2.Required("-ratelimit.seconds", secs)
-				r := v2.Integer("-ratelimit.requests", reqs)
-				s := v2.Integer("-ratelimit.seconds", secs)
-				h.Set(name, int(r), s)
+			reqs, secs, _ := strings.Cut(spec, "/")
+			v2.Required("-ratelimit.requests", reqs)
+			v2.Required("-ratelimit.seconds", secs)
+			reqN := v2.Integer("-ratelimit.requests", reqs)
+			secN := v2.Integer("-ratelimit.seconds", secs)
+			if !v2.HasErrors() {
+				v2.Range("-ratelimit.requests", reqN, 1, 0)
+				v2.Range("-ratelimit.seconds", secN, 1, 0)
 			}
 			if v2.HasErrors() {
 				v.Merge(v2)
+				continue
 			}
+			h.Set(name, int(reqN), secN)
 		}
 	}
 	return h

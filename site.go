@@ -594,7 +594,8 @@ func (s Site) DeleteOlderThan(ctx context.Context, days int) error {
 		return errors.Errorf("days must be at least 14: %d", days)
 	}
 
-	return zdb.TX(ctx, func(ctx context.Context) error {
+	deletedPaths := false
+	err := zdb.TX(ctx, func(ctx context.Context) error {
 		ival := Interval(ctx, days)
 
 		var pathIDs []SiteID
@@ -653,11 +654,16 @@ func (s Site) DeleteOlderThan(ctx context.Context, days int) error {
 				if err != nil {
 					return errors.Wrap(err, "Site.DeleteOlderThan")
 				}
+				deletedPaths = true
 			}
 		}
 
 		return nil
 	})
+	if err == nil && deletedPaths {
+		s.ClearCache(ctx, true)
+	}
+	return err
 }
 
 // Sites is a list of sites.
@@ -731,7 +737,7 @@ func (s *Sites) ContainsCNAME(ctx context.Context, cname string) (bool, error) {
 // OldSoftDeleted finds all sites which have been soft-deleted more than a week
 // ago.
 func (s *Sites) OldSoftDeleted(ctx context.Context) error {
-	err := zdb.Select(ctx, s, `select * from sites where state=$1`, StateDeleted)
+	err := zdb.Select(ctx, s, `select * from sites where state=$1 and updated_at < `+Interval(ctx, 7), StateDeleted)
 	return errors.Wrap(err, "Sites.OldSoftDeleted")
 }
 

@@ -2,6 +2,7 @@ package goatcounter_test
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	. "zgo.at/goatcounter/v2"
@@ -157,5 +158,42 @@ func TestMemstoreCollect(t *testing.T) {
 				t.Error(d)
 			}
 		})
+	}
+}
+
+func TestMemstoreStoreSessionsUpsert(t *testing.T) {
+	ctx := gctest.DB(t)
+	db := zdb.MustGetDB(ctx)
+
+	Memstore.StoreSessions(db)
+	Memstore.StoreSessions(db)
+
+	var n int
+	if err := zdb.Get(ctx, &n, `select count(*) from store where key='session'`); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("expected 1 session row, got %d", n)
+	}
+}
+
+func TestMemstoreWidthInteger(t *testing.T) {
+	ctx := gctest.DB(t)
+	ctx = ztime.WithNow(ctx, ztime.FromString("2020-06-18"))
+	site := Site{Settings: SiteSettings{Collect: CollectHits | CollectScreenSize}}
+	ctx = gctest.Site(ctx, t, &site, nil)
+
+	gctest.StoreHits(ctx, t, false, Hit{
+		Site: site.ID,
+		Path: "/float-width",
+		Size: Floats{1920.7},
+	})
+
+	var w int
+	if err := zdb.Get(ctx, &w, `select width from hits limit 1`); err != nil {
+		t.Fatal(err)
+	}
+	if w != int(math.Round(1920.7)) {
+		t.Fatalf("expected width %d, got %d", int(math.Round(1920.7)), w)
 	}
 }

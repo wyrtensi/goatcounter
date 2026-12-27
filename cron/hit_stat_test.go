@@ -1,12 +1,15 @@
 package cron_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
 
 	"zgo.at/goatcounter/v2"
+	"zgo.at/goatcounter/v2/cron"
 	"zgo.at/goatcounter/v2/gctest"
+	"zgo.at/zdb"
 	"zgo.at/zstd/zjson"
 	"zgo.at/zstd/ztest"
 	"zgo.at/zstd/ztime"
@@ -174,4 +177,102 @@ func TestHitStatsNoCollect(t *testing.T) {
 				"weekly": 1
 		}]}`,
 	)
+}
+
+func TestStatKeyCollisions(t *testing.T) {
+	now := time.Date(2020, 6, 18, 12, 0, 0, 0, time.UTC)
+	c1 := goatcounter.CampaignID(1)
+	c12 := goatcounter.CampaignID(12)
+	lang1 := "en-1"
+	lang12 := "en-12"
+
+	tests := []struct {
+		table string
+		setup func(ctx context.Context) error
+		hits  []goatcounter.Hit
+	}{
+		{
+			"ref_counts",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 1, RefID: 23, CreatedAt: now, FirstVisit: true},
+				{PathID: 12, RefID: 3, CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"browser_stats",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 23, BrowserID: 1, CreatedAt: now, FirstVisit: true},
+				{PathID: 3, BrowserID: 12, CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"system_stats",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 23, SystemID: 1, CreatedAt: now, FirstVisit: true},
+				{PathID: 3, SystemID: 12, CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"size_stats",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 23, Size: goatcounter.Floats{1}, CreatedAt: now, FirstVisit: true},
+				{PathID: 3, Size: goatcounter.Floats{12}, CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"campaign_stats",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 23, CampaignID: &c1, CreatedAt: now, FirstVisit: true},
+				{PathID: 3, CampaignID: &c12, CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"location_stats",
+			func(ctx context.Context) error {
+				return zdb.Exec(ctx, `insert into locations (country, region, country_name, region_name) values ('US', '1', 'United States', ''), ('US', '12', 'United States', '')`)
+			},
+			[]goatcounter.Hit{
+				{PathID: 23, Location: "US-1", CreatedAt: now, FirstVisit: true},
+				{PathID: 3, Location: "US-12", CreatedAt: now, FirstVisit: true},
+			},
+		},
+		{
+			"language_stats",
+			nil,
+			[]goatcounter.Hit{
+				{PathID: 23, Language: &lang1, CreatedAt: now, FirstVisit: true},
+				{PathID: 3, Language: &lang12, CreatedAt: now, FirstVisit: true},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.table, func(t *testing.T) {
+			ctx := gctest.DB(t)
+			site := goatcounter.MustGetSite(ctx)
+			if tt.setup != nil {
+				if err := tt.setup(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := cron.UpdateStats(ctx, site, site.ID, tt.hits); err != nil {
+				t.Fatal(err)
+			}
+
+			var n int
+			err := zdb.Get(ctx, &n, fmt.Sprintf(`select count(*) from %s`, tt.table))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != 2 {
+				t.Fatalf("expected 2 distinct rows in %s, got %d", tt.table, n)
+			}
+		})
+	}
 }

@@ -245,8 +245,14 @@ func cleanRefURL(ref string, refURL *url.URL) (string, bool) {
 	q.Del("__cf_chl_jschl_tk__")
 
 	s := refURL.String()
-	if len(s) > 1 {
-		return s[2:], false
+	if strings.HasPrefix(s, "//") {
+		if len(s) > 2 {
+			return s[2:], false
+		}
+		return "/", false
+	}
+	if s != "" {
+		return s, false
 	}
 	return "/", false
 }

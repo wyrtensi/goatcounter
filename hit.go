@@ -102,7 +102,7 @@ func (h *Hit) cleanPath(ctx context.Context) {
 
 		// Internet archive.
 		// /web/20200104233523/https://www.arp242.net/tmux.html
-		if strings.HasPrefix(h.Path, "/web/20") {
+		if isWaybackPath(h.Path) {
 			u, err := url.Parse(h.Path[20:])
 			if err == nil {
 				h.Path = u.Path
@@ -170,6 +170,19 @@ func (h *Hit) cleanPath(ctx context.Context) {
 		u.RawQuery = q.Encode()
 		h.Path = "/" + strings.Trim(u.String(), "/")
 	}
+}
+
+func isWaybackPath(p string) bool {
+	if len(p) <= 20 || !strings.HasPrefix(p, "/web/") || p[19] != '/' {
+		return false
+	}
+	for i := 5; i < 19; i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return false
+		}
+	}
+	rest := p[20:]
+	return strings.HasPrefix(rest, "http://") || strings.HasPrefix(rest, "https://")
 }
 
 // Defaults sets fields to default values, unless they're already set.
@@ -311,6 +324,12 @@ func (h *Hit) Validate(ctx context.Context, initial bool) error {
 		v.Append("created_at", "in the future")
 	}
 
+	for _, s := range h.Size {
+		if math.IsNaN(s) || math.IsInf(s, 0) || s < 0 || s > math.MaxInt32 {
+			v.Append("size", fmt.Sprintf("screen size %v is out of range of int32", s))
+		}
+	}
+
 	if initial {
 		v.Required("path", h.Path)
 		v.UTF8("path", h.Path)
@@ -319,11 +338,6 @@ func (h *Hit) Validate(ctx context.Context, initial bool) error {
 		v.Len("path", h.Path, 1, 2048)
 		v.Len("title", h.Title, 0, 1024)
 		v.Len("user_agent_header", h.UserAgentHeader, 0, 512)
-		for _, s := range h.Size {
-			if s > math.MaxInt32 {
-				v.Append("size", fmt.Sprintf("screen size %v is out of range of int32", s))
-			}
-		}
 	} else if h.Bot == 0 {
 		v.Required("path_id", h.PathID)
 
@@ -391,7 +405,7 @@ func (h *Hits) TestList(ctx context.Context, siteOnly bool) error {
 func (h *Hits) Purge(ctx context.Context, pathIDs []PathID) error {
 	return zdb.TX(ctx, func(ctx context.Context) error {
 		siteID := MustGetSite(ctx).ID
-		for _, t := range append(statTables, "hit_counts", "ref_counts", "hits", "paths") {
+		for _, t := range append(statTables, "campaign_stats", "hit_counts", "ref_counts", "hits", "paths") {
 			err := zdb.Exec(ctx, `/* Hits.Purge */
 				delete from :tbl where site_id=:site_id and path_id :in (:paths)`,
 				map[string]any{

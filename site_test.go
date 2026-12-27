@@ -4,9 +4,12 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	. "zgo.at/goatcounter/v2"
 	"zgo.at/goatcounter/v2/gctest"
+	"zgo.at/zdb"
+	"zgo.at/zstd/ztime"
 	"zgo.at/zvalidate"
 )
 
@@ -100,5 +103,38 @@ func TestSiteValidate(t *testing.T) {
 				t.Errorf("wrong error\nout:  %s\nwant: %s", verr.Errors, tt.want)
 			}
 		})
+	}
+}
+
+func TestSitesOldSoftDeleted(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	recent := Site{Code: "recent-del"}
+	if err := recent.Insert(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := recent.Delete(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+
+	old := Site{Code: "old-del"}
+	if err := old.Insert(ctx); err != nil {
+		t.Fatal(err)
+	}
+	oldID := old.ID
+	if err := old.Delete(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := zdb.Exec(ctx, `update sites set updated_at=$1 where site_id=$2`,
+		ztime.Now(ctx).Add(-8*24*time.Hour), oldID); err != nil {
+		t.Fatal(err)
+	}
+
+	var got Sites
+	if err := got.OldSoftDeleted(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != oldID {
+		t.Fatalf("expected only old site %d, got %+v", oldID, got)
 	}
 }

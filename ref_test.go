@@ -1,6 +1,7 @@
 package goatcounter_test
 
 import (
+	"net/url"
 	"testing"
 	"time"
 
@@ -98,5 +99,31 @@ func TestListTopRefs(t *testing.T) {
 		if d := ztest.Diff(zjson.MustMarshalString(have), want, ztest.DiffJSON); d != "" {
 			t.Error(d)
 		}
+	}
+}
+
+func TestCleanRefURLNonHTTP(t *testing.T) {
+	ctx := gctest.DB(t)
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"foo?a=1", "foo"},
+		{"ab?a=1", "ab"},
+		{"a?a=1", "a"},
+		{"https://example.com?a=1", "example.com"},
+		{"/?fbclid=foo", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			h := Hit{Ref: tt.in}
+			h.RefURL, _ = url.Parse(tt.in)
+			if err := h.Defaults(ctx, true); err != nil {
+				t.Fatal(err)
+			}
+			if h.Ref != tt.want {
+				t.Fatalf("got %q, want %q", h.Ref, tt.want)
+			}
+		})
 	}
 }

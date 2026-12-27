@@ -48,9 +48,10 @@ func TestRun(t *testing.T) {
 func TestMultiple(t *testing.T) {
 	defer reset()
 
-	MustRunTask("test")
-	MustRunTask("test")
-	Wait("test")
+	NewTask("test2", 2, testFunc)
+	MustRunTask("test2")
+	MustRunTask("test2")
+	Wait("test2")
 	if i.Load() != 2 {
 		t.Fatalf("i is %d, not 2", i.Load())
 	}
@@ -60,14 +61,70 @@ func TestWaitAll(t *testing.T) {
 	defer reset()
 
 	NewTask("test2", 2, testFunc)
+	NewTask("test3", 2, testFunc)
 
-	MustRunTask("test")
-	MustRunTask("test")
 	MustRunTask("test2")
 	MustRunTask("test2")
+	MustRunTask("test3")
+	MustRunTask("test3")
 	Wait("")
 	if i.Load() != 4 {
 		t.Fatalf("i is %d, not 4", i.Load())
+	}
+}
+
+func TestMaxPar(t *testing.T) {
+	defer reset()
+
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	NewTask("maxpar", 1, func(context.Context) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+
+	MustRunTask("maxpar")
+	<-started
+
+	err := RunTask("maxpar")
+	var tooMany *ErrTooManyJobs
+	if !errors.As(err, &tooMany) {
+		t.Fatalf("expected ErrTooManyJobs, got %v", err)
+	}
+	if tooMany.Num != 1 || tooMany.Task != "maxpar" {
+		t.Fatalf("unexpected ErrTooManyJobs: %+v", tooMany)
+	}
+
+	close(release)
+	Wait("maxpar")
+
+	if err := RunTask("maxpar"); err != nil {
+		t.Fatalf("expected RunTask to succeed after completion, got %v", err)
+	}
+	Wait("maxpar")
+}
+
+func TestInstancesBounded(t *testing.T) {
+	r := NewRunner(func(string, error) {})
+	r.NewTask("bounded", 1, func(context.Context) error { return nil })
+
+	for range 20 {
+		r.MustRunTask("bounded")
+		r.Wait("bounded")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	j := r.jobs["bounded"]
+	if j == nil {
+		t.Fatal("expected job entry for bounded")
+	}
+	if len(j.instances) != 0 {
+		t.Errorf("expected 0 instances after completion, got %d", len(j.instances))
+	}
+	if j.num != 0 {
+		t.Errorf("expected num=0 after completion, got %d", j.num)
 	}
 }
 
