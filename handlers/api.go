@@ -321,7 +321,11 @@ func (h api) export(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	var export goatcounter.Export
+	if req.Format == "" {
+		req.Format = "csv"
+	}
+
+	var export, resp goatcounter.Export
 	switch req.Format {
 	default:
 		return guru.Errorf(400, "unknown format: %q", req.Format)
@@ -333,8 +337,9 @@ func (h api) export(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		resp = export
 		ctx := context.WithoutCancel(r.Context())
-		bgrun.MustRunFunction(fmt.Sprintf("export api:%d", export.SiteID), func() { export.RunCSV(ctx, fp, false) })
+		bgrun.MustRunFunction(fmt.Sprintf("export api:%d", resp.SiteID), func() { export.RunCSV(ctx, fp, false) })
 	case "json":
 		if req.StartFromHitID != 0 {
 			return guru.New(400, "start_from_hit_id is only valid for CSV exports")
@@ -343,12 +348,13 @@ func (h api) export(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
+		resp = export
 		ctx := context.WithoutCancel(r.Context())
-		bgrun.MustRunFunction(fmt.Sprintf("export api:%d", export.SiteID), func() { export.RunJSON(ctx, fp, false) })
+		bgrun.MustRunFunction(fmt.Sprintf("export api:%d", resp.SiteID), func() { export.RunJSON(ctx, fp, false) })
 	}
 
 	w.WriteHeader(http.StatusAccepted)
-	return zhttp.JSON(w, export)
+	return zhttp.JSON(w, resp)
 }
 
 // GET /api/v0/export/{id} export
@@ -413,7 +419,7 @@ func (h api) exportDownload(w http.ResponseWriter, r *http.Request) error {
 
 	fp, err := os.Open(export.Path)
 	if err != nil {
-		if os.IsNotExist(err) && export.FinishedAt.Add(24*time.Hour).After(ztime.Now(r.Context())) {
+		if os.IsNotExist(err) && export.FinishedAt.Add(24*time.Hour).Before(ztime.Now(r.Context())) {
 			w.WriteHeader(400)
 			return zhttp.JSON(w, apiError{Error: "exports are kept for 24 hours; this export file has been deleted"})
 		}
@@ -430,7 +436,11 @@ func (h api) exportDownload(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	w.Header().Set("Content-Type", "application/gzip")
+	ct := "application/gzip"
+	if strings.HasSuffix(export.Path, ".zip") {
+		ct = "application/zip"
+	}
+	w.Header().Set("Content-Type", ct)
 	return zhttp.Stream(w, fp)
 }
 
@@ -572,6 +582,7 @@ func (h api) count(w http.ResponseWriter, r *http.Request) error {
 	}
 	filterIP := zslice.Remove(&args.Filter, "ip")
 	if len(args.Filter) > 0 {
+		w.WriteHeader(400)
 		return zhttp.JSON(w, apiError{Error: fmt.Sprintf("unknown value in Filter: %v", args.Filter)})
 	}
 
@@ -635,7 +646,11 @@ func (h api) count(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 
-		hit.Defaults(r.Context(), true) // don't get UA/Path; memstore will do that.
+		err = hit.Defaults(r.Context(), true) // don't get UA/Path; memstore will do that.
+		if err != nil {
+			errs[i] = err.Error()
+			continue
+		}
 		err = hit.Validate(r.Context(), true)
 		if err != nil {
 			errs[i] = err.Error()

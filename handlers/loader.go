@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strings"
@@ -47,6 +48,7 @@ func useWebsocket(r *http.Request) bool {
 // we can't use just the connection itself as an ID. We also can't use the
 // userID because a user can have two tabs open. So, we need a connection ID.
 type loaderT struct {
+	mu    sync.Mutex
 	conns *zcache.Cache[zint.Uint128, *loaderClient]
 }
 
@@ -67,13 +69,51 @@ type loaderClient struct {
 	conn *websocket.Conn
 }
 
-func (l *loaderT) register(id zint.Uint128)   { l.conns.Set(id, nil) }
-func (l *loaderT) unregister(id zint.Uint128) { l.conns.Delete(id) }
+func (l *loaderT) register(id zint.Uint128) {
+	l.mu.Lock()
+	prev, _ := l.conns.Get(id)
+	l.conns.Set(id, nil)
+	l.mu.Unlock()
+	if prev != nil && prev.conn != nil {
+		prev.conn.Close()
+	}
+}
+func (l *loaderT) unregister(id zint.Uint128) {
+	l.mu.Lock()
+	l.conns.Delete(id)
+	l.mu.Unlock()
+}
 func (l *loaderT) connect(r *http.Request, id zint.Uint128, c *websocket.Conn) {
-	l.conns.Set(id, &loaderClient{conn: c})
+	client := &loaderClient{conn: c}
+	l.mu.Lock()
+	prev, _ := l.conns.Get(id)
+	l.conns.Set(id, client)
+	l.mu.Unlock()
+	if prev != nil && prev.conn != nil {
+		prev.conn.Close()
+	}
+
+	c.SetReadLimit(1024)
+	ctx := context.WithoutCancel(r.Context())
+	go func() {
+		defer log.Recover(ctx)
+		defer func() {
+			l.mu.Lock()
+			if cur, ok := l.conns.Get(id); ok && cur == client {
+				l.conns.Delete(id)
+			}
+			l.mu.Unlock()
+			c.Close()
+		}()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
 }
 
-func (l loaderT) logError(err error) bool {
+func (l *loaderT) logError(err error) bool {
 	return err != nil && !strings.Contains(err.Error(), "use of closed network connection") && !strings.Contains(err.Error(), "write: broken pipe")
 }
 
@@ -103,6 +143,7 @@ func (l *loaderT) sendJSON(r *http.Request, id zint.Uint128, data any) {
 			return
 		}
 	}
+	l.conns.Touch(id)
 
 	c.Lock()
 	defer c.Unlock()
@@ -152,7 +193,7 @@ func (h *backend) loader(w http.ResponseWriter, r *http.Request) error {
 	}
 	id, err := zint.ParseUint128(ids, 16)
 	if err != nil {
-		return fmt.Errorf("id parameter: %w", err)
+		return guru.Errorf(400, "id parameter: %w", err)
 	}
 
 	u := websocket.Upgrader{
@@ -163,7 +204,7 @@ func (h *backend) loader(w http.ResponseWriter, r *http.Request) error {
 	}
 	c, err := u.Upgrade(w, r, nil)
 	if err != nil {
-		if !goatcounter.Config(r.Context()).GoatcounterCom && r.Header.Get("Sec-Websocket-Version") != "" {
+		if !goatcounter.Config(r.Context()).GoatcounterCom && websocket.IsWebSocketUpgrade(r) && r.Header.Get("Sec-Websocket-Version") != "" {
 			nfail := websocketFail.Add(1)
 			if nfail >= 2 {
 				log.Warn(r.Context(),

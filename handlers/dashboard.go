@@ -62,9 +62,6 @@ func (h backend) dashboard(w http.ResponseWriter, r *http.Request) error {
 	}
 	if rng.Start.IsZero() || rng.End.IsZero() {
 		rng = timeRange(r.Context(), view.Period, user.Settings.Timezone.Loc(), bool(user.Settings.SundayStartsWeek))
-		if err != nil {
-			return err
-		}
 
 		// Apply the same "a week before the first pageview at the most" limit
 		// that getPeriod() applies to explicit dates, so the first render of a
@@ -235,7 +232,6 @@ func (h backend) dashboard(w http.ResponseWriter, r *http.Request) error {
 		}
 
 		run.Wait()
-		loader.unregister(connectID)
 	}()
 
 	rng = rng.In(user.Settings.Timezone.Loc()).Locale(ztime.RangeLocale{
@@ -302,6 +298,9 @@ func (h backend) loadWidget(w http.ResponseWriter, r *http.Request) error {
 	if v.HasErrors() {
 		return v
 	}
+	if widget < 0 || widget >= len(user.Settings.Widgets) {
+		return guru.Errorf(400, "invalid widget ID: %d", widget)
+	}
 
 	args := widgets.SharedData{
 		Site:     Site(r.Context()),
@@ -330,6 +329,8 @@ func (h backend) loadWidget(w http.ResponseWriter, r *http.Request) error {
 
 		args.RowsOnly = true
 		args.Args.Group, args.Args.AllowGroups = getGroup(r, args.Args.Group, rng)
+		aligned := widgets.NewArgs(user, rng, goatcounter.View{Group: args.Args.Group}, args.Args.AllowGroups, args.Args.ShowRefs)
+		args.Args.Rng = aligned.Rng
 
 		if key != "" {
 			p.RefsForPath, _ = zstrconv.ParseInt[goatcounter.PathID](key, 10)

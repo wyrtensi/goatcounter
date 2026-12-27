@@ -1,9 +1,14 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"fmt"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +17,7 @@ import (
 	"zgo.at/goatcounter/v2/gctest"
 	"zgo.at/goatcounter/v2/pkg/bgrun"
 	"zgo.at/zdb"
+	"zgo.at/zhttp"
 	"zgo.at/zstd/ztest"
 	"zgo.at/zstd/ztime"
 )
@@ -400,4 +406,113 @@ func TestSettingsMerge(t *testing.T) {
             1        1        3          2025-06-13 00:00:00  1      Windows  10
 		`)
 	})
+}
+
+func TestSettingsExportDownloadContentType(t *testing.T) {
+	ctx := gctest.DB(t)
+	now := ztime.FromString("2025-06-18 12:00:00")
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "export.zip")
+	gzPath := filepath.Join(dir, "export.csv.gz")
+	if err := os.WriteFile(zipPath, []byte("zip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gzPath, []byte("gz"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	zipExp := goatcounter.Export{SiteID: Site(ctx).ID, Format: "json", Path: zipPath, CreatedAt: now, FinishedAt: &now}
+	gzExp := goatcounter.Export{SiteID: Site(ctx).ID, Format: "csv", Path: gzPath, CreatedAt: now, FinishedAt: &now}
+	if err := zdb.Insert(ctx, &zipExp); err != nil {
+		t.Fatal(err)
+	}
+	if err := zdb.Insert(ctx, &gzExp); err != nil {
+		t.Fatal(err)
+	}
+
+	router := newBackend(ctx)
+
+	r, rr := newTest(ctx, "GET", fmt.Sprintf("/settings/export/%d", zipExp.ID), nil)
+	login(t, r)
+	router.ServeHTTP(rr, r)
+	ztest.Code(t, rr, 200)
+	if got := rr.Header().Get("Content-Type"); got != "application/zip" {
+		t.Errorf("zip Content-Type = %q, want %q", got, "application/zip")
+	}
+
+	r, rr = newTest(ctx, "GET", fmt.Sprintf("/settings/export/%d", gzExp.ID), nil)
+	login(t, r)
+	router.ServeHTTP(rr, r)
+	ztest.Code(t, rr, 200)
+	if got := rr.Header().Get("Content-Type"); got != "application/gzip" {
+		t.Errorf("gz Content-Type = %q, want %q", got, "application/gzip")
+	}
+}
+
+func TestSettingsExportImportCSV(t *testing.T) {
+	ctx := gctest.DB(t)
+
+	// Invalid gzip upload must return 400 synchronously.
+	{
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		if err := mw.WriteField("format", "csv"); err != nil {
+			t.Fatal(err)
+		}
+		fw, err := mw.CreateFormFile("csv", "bad.csv.gz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte("not gzip data")); err != nil {
+			t.Fatal(err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		r, rr := newTest(ctx, "POST", "/settings/export/import?format=csv", &body)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		login(t, r)
+		newBackend(ctx).ServeHTTP(rr, r)
+		// ErrPage redirects multipart 400 errors with a flash error message.
+		ztest.Code(t, rr, 303)
+		f := zhttp.ReadFlash(rr, r)
+		if f == nil || !strings.Contains(f.Message, "Could not read as gzip") {
+			t.Fatalf("expected gzip flash error, got %#v", f)
+		}
+	}
+
+	// Plain CSV upload saves to a temp file and runs ImportCSV inside bgrun
+	// without closing the reader before the goroutine reads it. Using an
+	// invalid CSV version header also exercises the background error-email
+	// path with the detached context (without waiting for the 10s success
+	// email delay).
+	{
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		if err := mw.WriteField("format", "csv"); err != nil {
+			t.Fatal(err)
+		}
+		fw, err := mw.CreateFormFile("csv", "import.csv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write([]byte("9bad-version-header\n")); err != nil {
+			t.Fatal(err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		r, rr := newTest(ctx, "POST", "/settings/export/import?format=csv", &body)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		login(t, r)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 303)
+		f := zhttp.ReadFlash(rr, r)
+		if f == nil || !strings.Contains(f.Message, "Import started in the background") {
+			t.Fatalf("expected import-started flash message, got %#v", f)
+		}
+		bgrun.Wait("")
+	}
 }

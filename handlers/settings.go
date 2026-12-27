@@ -774,7 +774,11 @@ func (h settings) exportDownload(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	w.Header().Set("Content-Type", "application/gzip")
+	ct := "application/gzip"
+	if strings.HasSuffix(export.Path, ".zip") {
+		ct = "application/zip"
+	}
+	w.Header().Set("Content-Type", ct)
 	return zhttp.Stream(w, fp)
 }
 
@@ -814,21 +818,21 @@ func (h settings) exportImport(w http.ResponseWriter, r *http.Request) error {
 		user := User(r.Context())
 		ctx := context.WithoutCancel(r.Context())
 		bgrun.RunFunction(fmt.Sprintf("import:%d", Site(ctx).ID), func() {
+			defer os.Remove(tmp)
+
 			firstHitAt, err := goatcounter.ImportJSON(ctx, tmp, replace, true)
 			if err != nil {
-				if err != nil {
-					if e, ok := err.(*errors.StackErr); ok {
-						err = e.Unwrap()
-					}
+				if e, ok := err.(*errors.StackErr); ok {
+					err = e.Unwrap()
+				}
 
-					sendErr := blackmail.Get(ctx).Send("GoatCounter import error",
-						blackmail.From("GoatCounter import", goatcounter.Config(r.Context()).EmailFrom),
-						blackmail.To(user.Email),
-						blackmail.HeadersAutoreply(),
-						blackmail.BodyMustText(goatcounter.TplEmailImportError{Context: r.Context(), Error: err}.Render))
-					if sendErr != nil {
-						log.Error(ctx, sendErr)
-					}
+				sendErr := blackmail.Get(ctx).Send("GoatCounter import error",
+					blackmail.From("GoatCounter import", goatcounter.Config(ctx).EmailFrom),
+					blackmail.To(user.Email),
+					blackmail.HeadersAutoreply(),
+					blackmail.BodyMustText(goatcounter.TplEmailImportError{Context: ctx, Error: err}.Render))
+				if sendErr != nil {
+					log.Error(ctx, sendErr)
 				}
 			}
 			if firstHitAt != nil && !firstHitAt.IsZero() {
@@ -840,19 +844,58 @@ func (h settings) exportImport(w http.ResponseWriter, r *http.Request) error {
 		})
 
 	case "csv":
-		var fp io.ReadCloser = file
-		if strings.HasSuffix(head.Filename, ".gz") {
-			fp, err = gzip.NewReader(file)
+		isGzip := strings.HasSuffix(head.Filename, ".gz")
+		tmp, err := zhttp.SaveUpload(file, head)
+		if err != nil {
+			return err
+		}
+		if isGzip {
+			check, err := os.Open(tmp)
 			if err != nil {
+				os.Remove(tmp)
+				return err
+			}
+			gz, err := gzip.NewReader(check)
+			if err != nil {
+				check.Close()
+				os.Remove(tmp)
 				return guru.New(400, T(r.Context(), "error/could-not-read|Could not read as gzip: %(err)", err))
 			}
+			gz.Close()
+			check.Close()
 		}
-		defer fp.Close()
 
 		user := User(r.Context())
 		ctx := context.WithoutCancel(r.Context())
 		n := 0
 		bgrun.RunFunction(fmt.Sprintf("import:%d", Site(ctx).ID), func() {
+			defer os.Remove(tmp)
+
+			f, err := os.Open(tmp)
+			if err != nil {
+				log.Error(ctx, err)
+				return
+			}
+			defer f.Close()
+
+			var fp io.ReadCloser = f
+			if isGzip {
+				gz, err := gzip.NewReader(f)
+				if err != nil {
+					sendErr := blackmail.Get(ctx).Send("GoatCounter import error",
+						blackmail.From("GoatCounter import", goatcounter.Config(ctx).EmailFrom),
+						blackmail.To(user.Email),
+						blackmail.HeadersAutoreply(),
+						blackmail.BodyMustText(goatcounter.TplEmailImportError{Context: ctx, Error: err}.Render))
+					if sendErr != nil {
+						log.Error(ctx, sendErr)
+					}
+					return
+				}
+				defer gz.Close()
+				fp = gz
+			}
+
 			firstHitAt, err := goatcounter.ImportCSV(ctx, fp, replace, true, func(hit goatcounter.Hit, final bool) {
 				if final {
 					return
@@ -876,10 +919,10 @@ func (h settings) exportImport(w http.ResponseWriter, r *http.Request) error {
 				}
 
 				sendErr := blackmail.Get(ctx).Send("GoatCounter import error",
-					blackmail.From("GoatCounter import", goatcounter.Config(r.Context()).EmailFrom),
+					blackmail.From("GoatCounter import", goatcounter.Config(ctx).EmailFrom),
 					blackmail.To(user.Email),
 					blackmail.HeadersAutoreply(),
-					blackmail.BodyMustText(goatcounter.TplEmailImportError{Context: r.Context(), Error: err}.Render))
+					blackmail.BodyMustText(goatcounter.TplEmailImportError{Context: ctx, Error: err}.Render))
 				if sendErr != nil {
 					log.Error(ctx, sendErr)
 				}

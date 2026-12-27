@@ -596,6 +596,9 @@ func (w Widgets) Get(name string) Widgets {
 
 // ByID gets this widget by the position/ID.
 func (w Widgets) ByID(id int) Widget {
+	if id < 0 || id >= len(w) {
+		return nil
+	}
 	return w[id]
 }
 

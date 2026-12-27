@@ -439,12 +439,14 @@ func Ratelimit(withUA bool, getStore func(r *http.Request) ([]limiter.Store, str
 			// that ratelimits are ordered from longest to shortest.
 			var (
 				tokens, remaining, reset uint64
-				ok                       bool
+				ok                       = true
+				ran                      = false
 			)
 			for _, store := range stores {
 				if store == nil {
 					continue
 				}
+				ran = true
 				var err error
 				tokens, remaining, reset, ok, err = store.Take(r.Context(), key)
 				if err != nil {
@@ -456,6 +458,10 @@ func Ratelimit(withUA bool, getStore func(r *http.Request) ([]limiter.Store, str
 				if !ok {
 					break
 				}
+			}
+			if !ran {
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			t := time.Unix(0, int64(reset))

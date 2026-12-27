@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"zgo.at/goatcounter/v2"
 	"zgo.at/goatcounter/v2/gctest"
+	"zgo.at/goatcounter/v2/pkg/bgrun"
 	"zgo.at/jfmt"
 	"zgo.at/json"
 	"zgo.at/zdb"
@@ -1026,4 +1029,98 @@ func TestAPIAuthTouchWithoutUserInContext(t *testing.T) {
 	call(now)
 	// Follow-up call >24h later triggers Touch() again.
 	call(now.Add(25 * time.Hour))
+}
+
+func TestAPIExportAndCountFixes(t *testing.T) {
+	t.Run("default format csv", func(t *testing.T) {
+		ctx := gctest.DB(t)
+		r, rr := newAPITest(ctx, t, "POST", "/api/v0/export",
+			strings.NewReader(`{}`), goatcounter.APIPermExport)
+		newBackend(ctx).ServeHTTP(rr, r)
+		bgrun.Wait("")
+		ztest.Code(t, rr, http.StatusAccepted)
+
+		var exp goatcounter.Export
+		d := json.NewDecoder(rr.Body)
+		d.AllowReadonlyFields()
+		if err := d.Decode(&exp); err != nil {
+			t.Fatal(err)
+		}
+		if exp.Format != "csv" {
+			t.Errorf("export format = %q, want %q", exp.Format, "csv")
+		}
+		if exp.Path != "" {
+			os.Remove(exp.Path)
+		}
+	})
+
+	t.Run("download content type and expiry", func(t *testing.T) {
+		ctx := gctest.DB(t)
+		now := ztime.FromString("2025-06-18 12:00:00")
+		ctx = ztime.WithNow(ctx, now)
+
+		dir := t.TempDir()
+		zipPath := filepath.Join(dir, "export.zip")
+		gzPath := filepath.Join(dir, "export.csv.gz")
+		if err := os.WriteFile(zipPath, []byte("zip"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(gzPath, []byte("gz"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		finishedRecent := now.Add(-1 * time.Hour)
+		finishedExpired := now.Add(-25 * time.Hour)
+
+		exports := []goatcounter.Export{
+			{SiteID: Site(ctx).ID, Format: "json", Path: zipPath, CreatedAt: finishedRecent, FinishedAt: &finishedRecent},
+			{SiteID: Site(ctx).ID, Format: "csv", Path: gzPath, CreatedAt: finishedRecent, FinishedAt: &finishedRecent},
+			{SiteID: Site(ctx).ID, Format: "csv", Path: filepath.Join(dir, "missing.csv.gz"), CreatedAt: finishedExpired, FinishedAt: &finishedExpired},
+		}
+		for i := range exports {
+			if err := zdb.Insert(ctx, &exports[i]); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// .zip must return application/zip.
+		r, rr := newAPITest(ctx, t, "GET", fmt.Sprintf("/api/v0/export/%d/download", exports[0].ID), nil, goatcounter.APIPermExport)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 200)
+		if got := rr.Header().Get("Content-Type"); got != "application/zip" {
+			t.Errorf("zip Content-Type = %q, want %q", got, "application/zip")
+		}
+
+		// .csv.gz must return application/gzip.
+		r, rr = newAPITest(ctx, t, "GET", fmt.Sprintf("/api/v0/export/%d/download", exports[1].ID), nil, goatcounter.APIPermExport)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 200)
+		if got := rr.Header().Get("Content-Type"); got != "application/gzip" {
+			t.Errorf("gz Content-Type = %q, want %q", got, "application/gzip")
+		}
+
+		// Expired missing file (>24h old) must return 400.
+		r, rr = newAPITest(ctx, t, "GET", fmt.Sprintf("/api/v0/export/%d/download", exports[2].ID), nil, goatcounter.APIPermExport)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 400)
+		if !strings.Contains(rr.Body.String(), "exports are kept for 24 hours") {
+			t.Errorf("unexpected expired body: %s", rr.Body.String())
+		}
+	})
+
+	t.Run("count unknown filter returns 400", func(t *testing.T) {
+		ctx := gctest.DB(t)
+		body := APICountRequest{
+			NoSessions: true,
+			Filter:     []string{"bogus"},
+			Hits:       []APICountRequestHit{{Path: "/foo"}},
+		}
+		r, rr := newAPITest(ctx, t, "POST", "/api/v0/count",
+			bytes.NewReader(zjson.MustMarshal(body)), goatcounter.APIPermCount)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 400)
+		if !strings.Contains(rr.Body.String(), "unknown value in Filter") {
+			t.Errorf("unexpected body: %s", rr.Body.String())
+		}
+	})
 }

@@ -9,6 +9,7 @@ import (
 	"net/mail"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -21,9 +22,11 @@ import (
 	"zgo.at/goatcounter/v2/pkg/log"
 	"zgo.at/guru"
 	"zgo.at/otp"
+	"zgo.at/zcache/v2"
 	"zgo.at/zdb"
 	"zgo.at/zhttp"
 	"zgo.at/zhttp/auth"
+	"zgo.at/zstd/zcrypto"
 	"zgo.at/zvalidate"
 )
 
@@ -32,7 +35,17 @@ const (
 	mfaError   = "Token did not match; perhaps you waited too long? Try again."
 )
 
-var testTOTP = false
+type pendingTOTPLogin struct {
+	siteID goatcounter.SiteID
+	userID goatcounter.UserID
+	used   atomic.Bool
+}
+
+var (
+	testTOTP       = false
+	pendingTOTPTTL = 10 * time.Minute
+	pendingTOTPs   = zcache.New[string, *pendingTOTPLogin](pendingTOTPTTL, 5*time.Minute)
+)
 
 type user struct{}
 
@@ -177,14 +190,19 @@ func (h user) requestLogin(w http.ResponseWriter, r *http.Request) error {
 		return zhttp.SeeOther(w, "/user/new?email="+url.QueryEscape(args.Email))
 	}
 
+	if user.TOTPEnabled {
+		pendingToken := zcrypto.Secret256()
+		pendingTOTPs.Set(pendingToken, &pendingTOTPLogin{
+			siteID: Site(r.Context()).ID,
+			userID: user.ID,
+		})
+		return h.totpForm(w, r, pendingToken,
+			xsrftoken.Generate(pendingToken, strconv.Itoa(int(user.ID)), actionTOTP))
+	}
+
 	err = user.Login(r.Context())
 	if err != nil {
 		return err
-	}
-
-	if user.TOTPEnabled {
-		return h.totpForm(w, r, *user.LoginToken,
-			xsrftoken.Generate(*user.LoginToken, strconv.Itoa(int(user.ID)), actionTOTP))
 	}
 
 	auth.SetCookie(w, r, *user.LoginToken, cookieDomain(Site(r.Context()), r))
@@ -193,27 +211,41 @@ func (h user) requestLogin(w http.ResponseWriter, r *http.Request) error {
 
 func (h user) totpLogin(w http.ResponseWriter, r *http.Request) error {
 	args := struct {
-		LoginMAC       string `json:"loginmac"`
-		UserLoginToken string `json:"user_logintoken"`
-		Token          string `json:"totp_token"`
+		LoginMAC     string `json:"loginmac"`
+		PendingToken string `json:"pending_token"`
+		Token        string `json:"totp_token"`
 	}{}
 	_, err := zhttp.Decode(r, &args)
 	if err != nil {
 		return err
 	}
 
+	pending, ok := pendingTOTPs.Get(args.PendingToken)
+	if !ok || pending == nil || pending.siteID != Site(r.Context()).ID {
+		zhttp.FlashError(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
+		return zhttp.SeeOther(w, "/user/new")
+	}
+
 	var u goatcounter.User
-	err = u.ByTokenAndSite(r.Context(), args.UserLoginToken)
+	err = u.ByID(r.Context(), pending.userID)
 	if err != nil {
+		if zdb.ErrNoRows(err) {
+			pendingTOTPs.Delete(args.PendingToken)
+			zhttp.FlashError(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
+			return zhttp.SeeOther(w, "/user/new")
+		}
 		return err
 	}
 
-	valid := xsrftoken.Valid(args.LoginMAC, *u.LoginToken, strconv.Itoa(int(u.ID)), actionTOTP)
-	if testTOTP {
-		valid = true
+	if !u.TOTPEnabled {
+		pendingTOTPs.Delete(args.PendingToken)
+		zhttp.FlashError(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
+		return zhttp.SeeOther(w, "/user/new")
 	}
+
+	valid := xsrftoken.Valid(args.LoginMAC, args.PendingToken, strconv.Itoa(int(u.ID)), actionTOTP)
 	if !valid {
-		zhttp.Flash(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
+		zhttp.FlashError(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
 		return zhttp.SeeOther(w, "/user/new")
 	}
 
@@ -221,20 +253,33 @@ func (h user) totpLogin(w http.ResponseWriter, r *http.Request) error {
 		o := otp.New(u.TOTPSecret, 6, sha1.New, otp.TOTP(30*time.Second, time.Now))
 		if !o.Verify(args.Token, 1) {
 			zhttp.FlashError(w, r, mfaError)
-			return h.totpForm(w, r, *u.LoginToken, args.LoginMAC)
+			return h.totpForm(w, r, args.PendingToken, args.LoginMAC)
 		}
+	}
+
+	if !pending.used.CompareAndSwap(false, true) {
+		zhttp.FlashError(w, r, T(r.Context(), "error/login-invalid|Invalid login"))
+		return zhttp.SeeOther(w, "/user/new")
+	}
+	pendingTOTPs.Delete(args.PendingToken)
+
+	err = u.Login(r.Context())
+	if err != nil {
+		pending.used.Store(false)
+		pendingTOTPs.Set(args.PendingToken, pending)
+		return err
 	}
 
 	auth.SetCookie(w, r, *u.LoginToken, cookieDomain(Site(r.Context()), r))
 	return zhttp.SeeOther(w, "/")
 }
 
-func (h user) totpForm(w http.ResponseWriter, r *http.Request, loginToken, loginMAC string) error {
+func (h user) totpForm(w http.ResponseWriter, r *http.Request, pendingToken, loginMAC string) error {
 	return zhttp.Template(w, "totp.gohtml", struct {
 		Globals
-		LoginToken string
-		LoginMAC   string
-	}{newGlobals(w, r), loginToken, loginMAC})
+		PendingToken string
+		LoginMAC     string
+	}{newGlobals(w, r), pendingToken, loginMAC})
 }
 
 func (h user) reset(w http.ResponseWriter, r *http.Request) error {

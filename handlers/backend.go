@@ -99,13 +99,13 @@ func (h backend) Mount(r chi.Router, db zdb.DB, dev, saas bool, domainStatic str
 		// 4 pageviews/second should be more than enough.
 		rate := rr.With(Ratelimit(true, func(r *http.Request) ([]limiter.Store, string) {
 			if dev {
-				return []limiter.Store{mustNewMem(1<<30, 1)}, ""
+				return nil, ""
 			}
 			// From httpbuf
 			// TODO: in some setups this may always be true, e.g. when proxy
 			// through nginx without settings this properly. Need to check.
 			if r.RemoteAddr == "127.0.0.1" {
-				return []limiter.Store{mustNewMem(1<<14, 1)}, ""
+				return nil, ""
 			}
 			return []limiter.Store{ratelimits.Count}, ""
 		}))

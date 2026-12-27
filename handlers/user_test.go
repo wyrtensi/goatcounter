@@ -175,38 +175,95 @@ func TestUserLoginMFA(t *testing.T) {
 	newBackend(ctx).ServeHTTP(rr, r)
 	ztest.Code(t, rr, 200)
 
-	var mac, logintoken string
+	if c := rr.Header().Get("Set-Cookie"); strings.Contains(c, "key=") {
+		t.Fatalf("requestlogin must not set session cookie before TOTP verification: %q", c)
+	}
+
+	var dbUser goatcounter.User
+	if err := dbUser.ByID(ctx, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	if dbUser.LoginToken != nil && *dbUser.LoginToken != "" {
+		t.Fatalf("requestlogin must not populate users.login_token before TOTP verification: %q", *dbUser.LoginToken)
+	}
+
+	var mac, pendingToken string
 	{
 		m := regexp.MustCompile(`<input type="hidden" name="loginmac" value="([^"]+)">`).
 			FindStringSubmatch(rr.Body.String())
-		if len(m) != 2 {
-			t.Fatal()
-		}
-		if m[1] == "" {
-			t.Fatal()
+		if len(m) != 2 || m[1] == "" {
+			t.Fatal("missing loginmac hidden field")
 		}
 		mac = m[1]
 	}
 	{
-		m := regexp.MustCompile(`<input type="hidden" name="user_logintoken" value="([^"]+)">`).
+		m := regexp.MustCompile(`<input type="hidden" name="pending_token" value="([^"]+)">`).
 			FindStringSubmatch(rr.Body.String())
-		if len(m) != 2 {
-			t.Fatal()
+		if len(m) != 2 || m[1] == "" {
+			t.Fatal("missing pending_token hidden field")
 		}
-		if m[1] == "" {
-			t.Fatal()
-		}
-		logintoken = m[1]
+		pendingToken = m[1]
 	}
 
+	// Regression test: presenting the hidden pending_token as Cookie: key=...
+	// must NOT grant access to authenticated routes.
+	{
+		r, rr := newTest(ctx, "GET", "/user/pref", nil)
+		r.Header.Set("Cookie", "key="+pendingToken)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 303)
+		if l := rr.Header().Get("Location"); l != "/user/new" {
+			t.Fatalf("expected redirect to /user/new when using pending_token as cookie, got %q", l)
+		}
+	}
+
+	// Invalid TOTP code must not issue a session cookie.
+	{
+		r, rr := newTest(ctx, "POST", "/user/totplogin", nil)
+		body, ct, err := ztest.MultipartForm(map[string]string{
+			"loginmac":      mac,
+			"pending_token": pendingToken,
+			"totp_token":    "000000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", ct)
+		r.Body = io.NopCloser(body)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 200)
+		if c := rr.Header().Get("Set-Cookie"); strings.Contains(c, "key=") {
+			t.Fatalf("invalid TOTP code must not set session cookie: %q", c)
+		}
+	}
+
+	// Invalid MAC must be rejected even when testTOTP is true.
 	testTOTP = true
 	defer func() { testTOTP = false }()
+	{
+		r, rr := newTest(ctx, "POST", "/user/totplogin", nil)
+		body, ct, err := ztest.MultipartForm(map[string]string{
+			"loginmac":      "bad-mac",
+			"pending_token": pendingToken,
+			"totp_token":    "123456",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", ct)
+		r.Body = io.NopCloser(body)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 303)
+		if l := rr.Header().Get("Location"); l != "/user/new" {
+			t.Fatalf("expected redirect to /user/new on bad MAC, got %q", l)
+		}
+	}
 
 	r, rr = newTest(ctx, "POST", "/user/totplogin", nil)
 	body, ct, err = ztest.MultipartForm(map[string]string{
-		"loginmac":        mac,
-		"user_logintoken": logintoken,
-		"totp_token":      "123456",
+		"loginmac":      mac,
+		"pending_token": pendingToken,
+		"totp_token":    "123456",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +282,26 @@ func TestUserLoginMFA(t *testing.T) {
 	}
 	if c := rr.Header().Get("Set-Cookie"); !strings.HasPrefix(c, "key="+ztime.Now(ctx).Format("20060102")+"-") {
 		t.Error(c)
+	}
+
+	// Replaying the consumed pending_token must be rejected.
+	{
+		r, rr := newTest(ctx, "POST", "/user/totplogin", nil)
+		body, ct, err := ztest.MultipartForm(map[string]string{
+			"loginmac":      mac,
+			"pending_token": pendingToken,
+			"totp_token":    "123456",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Header.Set("Content-Type", ct)
+		r.Body = io.NopCloser(body)
+		newBackend(ctx).ServeHTTP(rr, r)
+		ztest.Code(t, rr, 303)
+		if l := rr.Header().Get("Location"); l != "/user/new" {
+			t.Fatalf("expected redirect to /user/new when replaying pending_token, got %q", l)
+		}
 	}
 }
 

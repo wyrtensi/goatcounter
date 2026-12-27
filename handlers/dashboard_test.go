@@ -4,10 +4,14 @@ import (
 	"context"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"zgo.at/goatcounter/v2"
+	"zgo.at/goatcounter/v2/gctest"
+	"zgo.at/zstd/zjson"
+	"zgo.at/zstd/ztest"
 	"zgo.at/zstd/ztime"
 )
 
@@ -112,5 +116,67 @@ func TestTimeRange(t *testing.T) {
 			// t.Run("Asia/Makassar", func(t *testing.T) {
 			// })
 		})
+	}
+}
+
+func TestDashboardInvalidPeriodStartAndWidgetBounds(t *testing.T) {
+	ctx := gctest.DB(t)
+	router := newBackend(ctx)
+
+	// Invalid period-start should flash an error and still render the dashboard (200).
+	{
+		r, rr := newTest(ctx, "GET", "/?period-start=not-a-date", nil)
+		login(t, r)
+		router.ServeHTTP(rr, r)
+		ztest.Code(t, rr, 200)
+	}
+
+	// Out-of-bounds widget IDs must return 400 instead of panicking.
+	for _, url := range []string{
+		"/load-widget?widget=-1",
+		"/load-widget?widget=999",
+		"/user/dashboard/-1",
+		"/user/dashboard/999",
+	} {
+		r, rr := newTest(ctx, "GET", url, nil)
+		login(t, r)
+		router.ServeHTTP(rr, r)
+		ztest.Code(t, rr, 400)
+	}
+
+	// Widgets.ByID must return nil for negative or out-of-range indices.
+	widgets := User(ctx).Settings.Widgets
+	if got := widgets.ByID(-1); got != nil {
+		t.Errorf("ByID(-1) = %v, want nil", got)
+	}
+	if got := widgets.ByID(len(widgets)); got != nil {
+		t.Errorf("ByID(%d) = %v, want nil", len(widgets), got)
+	}
+}
+
+func TestLoadWidgetMonthAlignment(t *testing.T) {
+	ctx := gctest.DB(t)
+	site := Site(ctx)
+	if err := site.UpdateFirstHitAt(ctx, ztime.FromString("2019-01-01 00:00:00")); err != nil {
+		t.Fatal(err)
+	}
+
+	gctest.StoreHits(ctx, t, false,
+		goatcounter.Hit{FirstVisit: true, Path: "/early-month", CreatedAt: time.Date(2020, 1, 2, 12, 0, 0, 0, time.UTC)},
+	)
+
+	r, rr := newTest(ctx, "GET", "/load-widget?widget=0&max=10&period-start=2020-01-15&period-end=2021-02-15&group=month", nil)
+	login(t, r)
+	newBackend(ctx).ServeHTTP(rr, r)
+	ztest.Code(t, rr, 200)
+
+	var body map[string]any
+	zjson.MustUnmarshal(rr.Body.Bytes(), &body)
+	html, _ := body["html"].(string)
+	if html == "" {
+		t.Fatalf("expected non-empty html in response: %v", body)
+	}
+	if !strings.Contains(html, "/early-month") {
+		t.Errorf("expected month-aligned loadWidget to include /early-month, got: %s", html)
 	}
 }

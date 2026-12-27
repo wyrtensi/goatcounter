@@ -116,7 +116,11 @@ func (h settings) userDashboardID(w http.ResponseWriter, r *http.Request) error 
 		return v
 	}
 
-	wid := widgets.FromSiteWidget(r.Context(), User(r.Context()).Settings.Widgets.ByID(id))
+	user := User(r.Context())
+	if id < 0 || id >= len(user.Settings.Widgets) {
+		return guru.Errorf(400, "invalid widget ID: %d", id)
+	}
+	wid := widgets.FromSiteWidget(r.Context(), user.Settings.Widgets.ByID(id))
 
 	return zhttp.Template(w, "_dashboard_configure_widget.gohtml", struct {
 		Globals
@@ -150,8 +154,8 @@ func (h settings) userDashboardIDSave(w http.ResponseWriter, r *http.Request) er
 	if len(args.Widgets) != 1 {
 		return fmt.Errorf("invalid number of widgets: %d", len(args.Widgets))
 	}
-	if id > len(user.Settings.Widgets)-1 {
-		return fmt.Errorf("invalid widget ID: %d", id)
+	if id < 0 || id >= len(user.Settings.Widgets) {
+		return guru.Errorf(400, "invalid widget ID: %d", id)
 	}
 
 	// TODO: name is blank?

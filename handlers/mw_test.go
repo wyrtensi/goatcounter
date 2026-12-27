@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sethvargo/go-limiter"
 	"zgo.at/goatcounter/v2"
 	"zgo.at/goatcounter/v2/gctest"
 	"zgo.at/zstd/zmap"
@@ -108,6 +109,29 @@ func TestAddCSP(t *testing.T) {
 				t.Error(d)
 			}
 		})
+	}
+}
+
+func TestRatelimitNilStores(t *testing.T) {
+	mw := Ratelimit(false, func(*http.Request) ([]limiter.Store, string) {
+		return []limiter.Store{nil, nil}, ""
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	}))
+
+	r := httptest.NewRequest("GET", "/", nil)
+	rr := httptest.NewRecorder()
+	mw.ServeHTTP(rr, r)
+
+	ztest.Code(t, rr, http.StatusOK)
+	if rr.Body.String() != "ok" {
+		t.Errorf("got body %q, want %q", rr.Body.String(), "ok")
+	}
+	for _, h := range []string{"X-Rate-Limit-Limit", "X-Rate-Limit-Remaining", "X-Rate-Limit-Reset", "Retry-After"} {
+		if got := rr.Header().Get(h); got != "" {
+			t.Errorf("unexpected header %s=%q", h, got)
+		}
 	}
 }
 

@@ -5,7 +5,7 @@
 
 <form method="post" action="{{.Base}}/user/totplogin" class="vertical">
 	<input type="hidden" name="loginmac" value="{{.LoginMAC}}">
-	<input type="hidden" name="user_logintoken" value="{{.LoginToken}}">
+	<input type="hidden" name="pending_token" value="{{.PendingToken}}">
 
 	<label for="totp_token">{{.T "label/mfa-token|MFA Token"}}</label>
 	<input type="text" name="totp_token" id="totp_token"

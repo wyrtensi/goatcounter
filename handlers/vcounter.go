@@ -22,6 +22,7 @@ import (
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
 	"zgo.at/goatcounter/v2"
+	"zgo.at/goatcounter/v2/pkg/log"
 	"zgo.at/guru"
 	"zgo.at/zcache/v2"
 	"zgo.at/zdb"
@@ -106,8 +107,9 @@ type vcache struct {
 var (
 	vcounterTTL         = 4 * time.Hour
 	vcounterNotFoundTTL = 5 * time.Minute
-	vcounterCache       = zcache.New[string, vcache](vcounterTTL, time.Hour*8)
+	vcounterCache       = zcache.New[string, vcache](vcounterTTL, 15*time.Minute)
 	vcounterUpdate      = zcache.New[string, struct{}](zcache.NoExpiration, zcache.NoExpiration)
+	vcounterUpdateMu    sync.Mutex
 )
 
 func (h vcounter) get(ctx context.Context, path, ext string, q url.Values, total bool) (bool, []byte, string, error) {
@@ -116,6 +118,9 @@ func (h vcounter) get(ctx context.Context, path, ext string, q url.Values, total
 		noBranding = q.Get("no_branding") != ""
 		style      = q.Get("style")
 	)
+	if strings.ContainsAny(style, "<>") {
+		return false, nil, "", guru.New(400, "style parameter cannot contain '<' or '>'")
+	}
 
 	var (
 		rng      ztime.Range
@@ -142,6 +147,7 @@ func (h vcounter) get(ctx context.Context, path, ext string, q url.Values, total
 		if err != nil {
 			return false, nil, "", guru.WithCode(400, err)
 		}
+		rng.End = rng.End.Add(24*time.Hour - time.Second)
 	}
 
 	var hl goatcounter.HitList
@@ -250,10 +256,16 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 	}
 
 	var (
-		q         = r.URL.Query()
-		path, ext = zfilepath.SplitExt(r.URL.Path[9:])
-		total     = path == "TOTAL"
+		q           = r.URL.Query()
+		path, ext   = zfilepath.SplitExt(r.URL.Path[9:])
+		total       = path == "TOTAL"
+		noBranding  = q.Get("no_branding") != ""
+		style       = q.Get("style")
+		customStyle = style != "" && (ext == "html" || ext == "svg")
 	)
+	if strings.ContainsAny(style, "<>") {
+		return guru.New(400, "style parameter cannot contain '<' or '>'")
+	}
 	// Sanitize slashes, but only if we can't find the path (so events work).
 	if !total {
 		var p goatcounter.Path
@@ -266,9 +278,15 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 
-	// Don't need to take options in to account for cache. Some people are using
-	// "cache buster" URL params so can't use all of r.URL.
-	cachekey := strconv.FormatInt(int64(site.ID), 10) + "-" + path + "." + ext + "-" + q.Get("start") + "-" + q.Get("end")
+	// Don't need to take arbitrary options in to account for cache (people use
+	// "cache buster" URL params). Include no_branding for rendered formats, and
+	// skip the shared cache when custom style is supplied to prevent cache
+	// poisoning and unbounded cache growth.
+	nb := ""
+	if noBranding && ext != "json" {
+		nb = "-nb"
+	}
+	cachekey := strconv.FormatInt(int64(site.ID), 10) + "-" + path + "." + ext + "-" + q.Get("start") + "-" + q.Get("end") + nb
 
 	getcount := func(ctx context.Context) (vcache, error) {
 		notfound, out, ct, err := h.get(ctx, path, ext, q, total)
@@ -282,7 +300,9 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 		now := time.Now()
 		c := vcache{out: out, ct: ct, created: now, expires: now.Add(ttl), notfound: notfound}
 
-		vcounterCache.SetWithExpire(cachekey, c, ttl)
+		if !customStyle {
+			vcounterCache.SetWithExpire(cachekey, c, ttl)
+		}
 		return c, nil
 	}
 	send := func(c vcache) error {
@@ -300,22 +320,32 @@ func (h vcounter) counter(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 
-	cached, expired, ok := vcounterCache.GetStale(cachekey)
-	if ok {
-		// Cache expired: still use the old cache, but start a goroutine to update it.
-		if expired {
-			if _, ok := vcounterUpdate.Get(cachekey); !ok {
-				vcounterUpdate.Set(cachekey, struct{}{})
-				bgCtx := context.WithoutCancel(r.Context())
-				go func() {
-					defer vcounterUpdate.Delete(cachekey)
-					ctx, cancel := context.WithTimeout(bgCtx, time.Minute)
-					defer cancel()
-					getcount(ctx)
-				}()
+	if !customStyle {
+		cached, expired, ok := vcounterCache.GetStale(cachekey)
+		if ok {
+			// Cache expired: still use the old cache, but start a goroutine to update it.
+			if expired {
+				vcounterUpdateMu.Lock()
+				_, updating := vcounterUpdate.Get(cachekey)
+				if !updating {
+					vcounterUpdate.Set(cachekey, struct{}{})
+				}
+				vcounterUpdateMu.Unlock()
+				if !updating {
+					bgCtx := context.WithoutCancel(r.Context())
+					go func() {
+						defer vcounterUpdate.Delete(cachekey)
+						defer log.Recover(bgCtx)
+						ctx, cancel := context.WithTimeout(bgCtx, time.Minute)
+						defer cancel()
+						if _, err := getcount(ctx); err != nil {
+							log.Error(ctx, err, "cachekey", cachekey)
+						}
+					}()
+				}
 			}
+			return send(cached)
 		}
-		return send(cached)
 	}
 
 	c, err := getcount(r.Context())
